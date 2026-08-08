@@ -6,17 +6,7 @@ from typing import Any
 import numpy as np
 
 
-@dataclass(slots=True)
-class VideoFrame:
-    """A frame with both source and local acquisition clocks."""
-
-    image_bgr: np.ndarray
-    frame_id: int
-    source_timestamp_ns: int
-    capture_monotonic_ns: int
-
-
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class SkeletonFrame:
     """One timestamped native-MHR skeletal estimate.
 
@@ -26,7 +16,7 @@ class SkeletonFrame:
 
     frame_id: int
     source_timestamp_ns: int
-    capture_monotonic_ns: int
+    submit_monotonic_ns: int
     output_monotonic_ns: int
     joint_names: tuple[str, ...]
     joint_parents: np.ndarray
@@ -47,18 +37,32 @@ class SkeletonFrame:
     association_confidence: float | None = None
     target_age_frames: int | None = None
 
+    def __post_init__(self) -> None:
+        # Frames are shared with the filter's causal history and latest-output
+        # slot. Make accidental consumer mutation fail loudly instead of
+        # changing subsequent filtered results.
+        for value in (
+            self.joint_parents,
+            self.root_translation,
+            self.joint_positions,
+            self.local_joint_quaternions,
+            self.global_joint_quaternions,
+            self.joint_confidence,
+        ):
+            value.setflags(write=False)
+
     @property
     def latency_ms(self) -> float:
-        return (self.output_monotonic_ns - self.capture_monotonic_ns) / 1e6
+        return (self.output_monotonic_ns - self.submit_monotonic_ns) / 1e6
 
     def metadata(self) -> dict[str, Any]:
         """Return JSON-safe metadata for logging and control diagnostics."""
 
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "frame_id": self.frame_id,
             "source_timestamp_ns": self.source_timestamp_ns,
-            "capture_monotonic_ns": self.capture_monotonic_ns,
+            "submit_monotonic_ns": self.submit_monotonic_ns,
             "output_monotonic_ns": self.output_monotonic_ns,
             "coordinate_frame": self.coordinate_frame,
             "quaternion_order": "xyzw",

@@ -318,15 +318,12 @@ wheels = [
 
 [[package]]
 name = "fast-sam-3d-body"
-version = "0.1.0"
-source = { virtual = "." }
+version = "0.2.0"
+source = { editable = "." }
 dependencies = [
     { name = "appdirs" },
     { name = "braceexpand" },
-    { name = "chump" },
-    { name = "chumpy" },
     { name = "cython" },
-    { name = "detectron2" },
     { name = "dill" },
     { name = "einops" },
     { name = "fvcore" },
@@ -350,7 +347,6 @@ dependencies = [
     { name = "pandas" },
     { name = "pillow" },
     { name = "pycocotools" },
-    { name = "pyrealsense2" },
     { name = "pyrender" },
     { name = "pyrootutils" },
     { name = "pytorch-lightning" },
@@ -360,7 +356,6 @@ dependencies = [
     { name = "scipy" },
     { name = "seaborn" },
     { name = "setuptools" },
-    { name = "smplx" },
     { name = "tensorboard" },
     { name = "tensorrt-cu12" },
     { name = "tensorrt-cu12-bindings" },
@@ -378,6 +373,17 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+legacy-realsense = [
+    { name = "pyrealsense2" },
+]
+legacy-smpl = [
+    { name = "chump" },
+    { name = "chumpy" },
+    { name = "smplx" },
+]
+legacy-vitdet = [
+    { name = "detectron2" },
+]
 legacy-zmq = [
     { name = "pyzmq" },
 ]
@@ -392,10 +398,10 @@ dev = [
 requires-dist = [
     { name = "appdirs" },
     { name = "braceexpand" },
-    { name = "chump" },
-    { name = "chumpy" },
+    { name = "chump", marker = "extra == 'legacy-smpl'" },
+    { name = "chumpy", marker = "extra == 'legacy-smpl'" },
     { name = "cython" },
-    { name = "detectron2", git = "https://github.com/facebookresearch/detectron2.git?rev=a1ce2f9" },
+    { name = "detectron2", marker = "extra == 'legacy-vitdet'", git = "https://github.com/facebookresearch/detectron2.git?rev=a1ce2f9" },
     { name = "dill" },
     { name = "einops" },
     { name = "fvcore" },
@@ -419,7 +425,7 @@ requires-dist = [
     { name = "pandas" },
     { name = "pillow" },
     { name = "pycocotools" },
-    { name = "pyrealsense2" },
+    { name = "pyrealsense2", marker = "extra == 'legacy-realsense'" },
     { name = "pyrender" },
     { name = "pyrootutils" },
     { name = "pytorch-lightning" },
@@ -430,7 +436,7 @@ requires-dist = [
     { name = "scipy" },
     { name = "seaborn" },
     { name = "setuptools", specifier = "<81" },
-    { name = "smplx" },
+    { name = "smplx", marker = "extra == 'legacy-smpl'" },
     { name = "tensorboard" },
     { name = "tensorrt-cu12", specifier = "==10.16.1.11" },
     { name = "tensorrt-cu12-bindings", specifier = "==10.16.1.11" },
@@ -446,7 +452,7 @@ requires-dist = [
     { name = "xtcocotools" },
     { name = "yacs" },
 ]
-provides-extras = ["legacy-zmq"]
+provides-extras = ["legacy-zmq", "legacy-realsense", "legacy-smpl", "legacy-vitdet"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -200,7 +200,7 @@ class MHRSkeletonAdapter:
         *,
         frame_id: int,
         source_timestamp_ns: int,
-        capture_monotonic_ns: int,
+        submit_monotonic_ns: int,
         output_monotonic_ns: int,
         inference_ms: float,
         detection_ms: float | None = None,
@@ -253,7 +253,7 @@ class MHRSkeletonAdapter:
         return SkeletonFrame(
             frame_id=frame_id,
             source_timestamp_ns=source_timestamp_ns,
-            capture_monotonic_ns=capture_monotonic_ns,
+            submit_monotonic_ns=submit_monotonic_ns,
             output_monotonic_ns=output_monotonic_ns,
             joint_names=self.joint_names,
             joint_parents=self.joint_parents.copy(),

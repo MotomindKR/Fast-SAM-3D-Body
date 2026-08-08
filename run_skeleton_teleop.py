@@ -8,20 +8,25 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 import math
 import os
 from pathlib import Path
 import signal
 import sys
 import time
-import warnings
+
+import cv2
+import numpy as np
+
+from teleop.calibration import load_camera_intrinsics
+from teleop.runtime import (
+    MODEL_IMAGE_SIZE_ALIGNMENT,
+    TeleopConfig,
+    create_pipeline,
+    resolve_runtime_paths,
+)
 
 DEFAULT_YOLO_ENGINE = "checkpoints/yolo/yolo11m-pose.engine"
-DEFAULT_BACKBONE_ENGINE = (
-    "checkpoints/sam-3d-body-dinov3/backbone_trt/backbone_dinov3_fp16.engine"
-)
-MODEL_IMAGE_SIZE_ALIGNMENT = 64
 
 
 def image_size_argument(value: str) -> int:
@@ -64,84 +69,6 @@ def association_margin_argument(value: str) -> float:
     return result
 
 
-def default_backbone_engine(image_size: int) -> str:
-    if image_size == 512:
-        return DEFAULT_BACKBONE_ENGINE
-    suffix = f"_{image_size}"
-    return (
-        "checkpoints/sam-3d-body-dinov3/backbone_trt/"
-        f"backbone_dinov3{suffix}_fp16.engine"
-    )
-
-
-def default_batched_backbone_engine(image_size: int) -> str:
-    suffix = "" if image_size == 512 else f"_{image_size}"
-    return (
-        "checkpoints/sam-3d-body-dinov3/backbone_trt/"
-        f"backbone_dinov3{suffix}_batched_fp16.engine"
-    )
-
-
-def configure_profile(
-    profile: str, image_size: int, backbone_engine: str | None
-) -> None:
-    common = {
-        "IMG_SIZE": str(image_size),
-        "GPU_BODY_PREP": "1",
-        "GPU_HAND_PREP": "1",
-        "PARALLEL_DECODERS": "1",
-        "DEBUG_NAN": "0",
-        "DEBUG_HAND_PREP": "0",
-        "DEBUG_BACKBONE_INPUT": "0",
-        "INTERM_TIMING": "0",
-        "SAM3D_SYNC_TIMING": "0",
-        "SAM3D_VERBOSE": "0",
-        "MHR_USE_CUDA_GRAPH": "0",
-        "TRT_PERSISTENT_BUFFERS": "1",
-        "TRT_DEDICATED_STREAM": "1",
-        "TORCHINDUCTOR_CUDAGRAPH_TREES": "0",
-        "COMPILE_WARMUP_BATCH_SIZES": "1",
-        # On the RTX 5090/TensorRT path, decoder compilation measured slower
-        # than eager execution and adds a large first-frame stall.
-        "USE_COMPILE": "0",
-    }
-    profiles = {
-        "quality": {
-            "DECODER_CUDA_GRAPH": "0",
-            "MHR_NO_CORRECTIVES": "0",
-            "SKIP_KEYPOINT_PROMPT": "0",
-            "KEYPOINT_PROMPT_INTERM_INTERVAL": "1",
-            "BODY_INTERM_PRED_LAYERS": "0,1,2,3",
-            "HAND_INTERM_PRED_LAYERS": "0,1,2,3",
-        },
-        "balanced": {
-            "DECODER_CUDA_GRAPH": "1",
-            "MHR_NO_CORRECTIVES": "1",
-            "SKIP_KEYPOINT_PROMPT": "0",
-            "KEYPOINT_PROMPT_INTERM_INTERVAL": "1",
-            "BODY_INTERM_PRED_LAYERS": "0,1,2",
-            "HAND_INTERM_PRED_LAYERS": "0,1",
-        },
-        "fast": {
-            "DECODER_CUDA_GRAPH": "1",
-            "MHR_NO_CORRECTIVES": "1",
-            "SKIP_KEYPOINT_PROMPT": "1",
-            "KEYPOINT_PROMPT_INTERM_INTERVAL": "999",
-            "BODY_INTERM_PRED_LAYERS": "0,1,2",
-            "HAND_INTERM_PRED_LAYERS": "0,1",
-        },
-    }
-    os.environ.update(common)
-    os.environ.update(profiles[profile])
-    backbone_engine = backbone_engine or default_backbone_engine(image_size)
-    if Path(backbone_engine).is_file():
-        os.environ["USE_TRT_BACKBONE"] = "1"
-        os.environ["TRT_BACKBONE_PATH"] = backbone_engine
-    else:
-        os.environ["USE_TRT_BACKBONE"] = "0"
-        os.environ.pop("TRT_BACKBONE_PATH", None)
-
-
 def format_number(value: float) -> str:
     return "n/a" if not math.isfinite(value) else f"{value:.1f}"
 
@@ -156,6 +83,81 @@ def json_compatible(value):
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
+
+
+class OpenCVInputAdapter:
+    """CLI-only decoder that submits RGB matrices to the transport-free core."""
+
+    def __init__(
+        self,
+        source: str | int,
+        backend: str = "auto",
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        fps: float | None = None,
+        fourcc: str | None = None,
+        realtime_playback: bool = True,
+    ):
+        if isinstance(source, str) and source.isdecimal():
+            source = int(source)
+        self.source = source
+        api = cv2.CAP_GSTREAMER if backend == "gstreamer" else cv2.CAP_ANY
+        self.capture = cv2.VideoCapture(source, api)
+        if not self.capture.isOpened():
+            raise RuntimeError(f"Unable to open video source: {source}")
+        self.capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if fourcc is not None:
+            if len(fourcc) != 4:
+                raise ValueError("fourcc must contain exactly four characters")
+            self.capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+        if width is not None:
+            self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        if height is not None:
+            self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        if fps is not None:
+            self.capture.set(cv2.CAP_PROP_FPS, fps)
+        self.fps = float(self.capture.get(cv2.CAP_PROP_FPS))
+        if not math.isfinite(self.fps) or self.fps <= 0:
+            self.fps = 30.0
+        self.frame_size = (
+            int(self.capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+            int(self.capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+        )
+        self.is_file = isinstance(source, str) and Path(source).is_file()
+        self.realtime_playback = realtime_playback
+        self._frame_index = 0
+        self._source_base_ns: int | None = None
+        self._playback_base_ns: int | None = None
+
+    def read(self) -> tuple[np.ndarray | None, int | None]:
+        ok, image_bgr = self.capture.read()
+        if not ok:
+            return None, None
+        if self.is_file:
+            timestamp_ns = int(self._frame_index * 1e9 / self.fps)
+        else:
+            timestamp_ns = time.perf_counter_ns()
+        self._frame_index += 1
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        return image_rgb, timestamp_ns
+
+    def pace(self, timestamp_ns: int) -> None:
+        if not self.is_file or not self.realtime_playback:
+            return
+        now_ns = time.perf_counter_ns()
+        if self._source_base_ns is None:
+            self._source_base_ns = timestamp_ns
+            self._playback_base_ns = now_ns
+            return
+        assert self._playback_base_ns is not None
+        target_ns = self._playback_base_ns + (timestamp_ns - self._source_base_ns)
+        delay_s = (target_ns - now_ns) / 1e9
+        if 0.0 < delay_s < 1.0:
+            time.sleep(delay_s)
+
+    def close(self) -> None:
+        self.capture.release()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -264,63 +266,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
-    backbone_engine = args.backbone_engine
-    if args.temporal_batch_size > 1 and backbone_engine is None:
-        backbone_engine = default_batched_backbone_engine(args.image_size)
-    if args.temporal_batch_size > 1 and not Path(backbone_engine).is_file():
-        raise FileNotFoundError(
-            f"Temporal batching requires {backbone_engine}. Build it with: "
-            f"python convert_backbone_tensorrt.py --convert_trt --image-size "
-            f"{args.image_size} --fixed-batch-profiles 3,6,9,12"
-        )
-    configure_profile(args.profile, args.image_size, backbone_engine)
-    logging.getLogger("sam_3d_body.utils.checkpoint").setLevel(logging.ERROR)
-    warnings.filterwarnings("ignore", message="Momentum is not enabled")
-
-    # Import model modules only after the profile environment has been fixed.
-    from mocap.core.setup_estimator import build_default_estimator
-    from sam_3d_body.utils.tensorrt_manifest import (
-        load_engine_manifest,
-        manifest_path,
-        sha256_file,
-    )
-    from teleop.pipeline import SkeletonTeleopPipeline
-    from teleop.sources import OpenCVSource, load_camera_intrinsics
-
     intrinsics = load_camera_intrinsics(args.intrinsics)
-
-    print(
-        f"Loading profile={args.profile}, image={args.image_size}, "
-        f"temporal_batch={args.temporal_batch_size}, source={args.source}, "
-        f"detection={'prefetch' if args.nonblocking_detection else 'inline'}, "
-        f"person_selection={args.person_selection}",
-        flush=True,
-    )
-    estimator = build_default_estimator(
+    runtime_config = TeleopConfig(
+        profile=args.profile,
         image_size=args.image_size,
-        yolo_model_path=args.yolo_engine,
-        enable_fov_estimator=False,
-    )
-    # Open live inputs after model initialization so camera-side buffers cannot
-    # accumulate stale frames during the relatively expensive model load.
-    source = OpenCVSource(
-        args.source,
-        backend=args.backend,
-        width=args.camera_width,
-        height=args.camera_height,
-        fps=args.camera_fps,
-        fourcc=args.camera_fourcc,
-    )
-    source_fps = source.fps
-    source_frame_size = source.frame_size
-    pipeline = SkeletonTeleopPipeline(
-        estimator=estimator,
-        source=source,
-        camera_intrinsics=intrinsics,
+        yolo_model=args.yolo_engine,
+        backbone_engine=args.backbone_engine,
         joint_set=args.joint_set,
         smoothing_time_constant_ms=args.smoothing_ms,
         bbox_threshold=args.bbox_threshold,
-        realtime_playback=not args.no_realtime_playback,
         temporal_batch_size=args.temporal_batch_size,
         prefetch_detections=args.nonblocking_detection,
         person_selection=args.person_selection,
@@ -329,6 +283,29 @@ def main() -> int:
         target_max_association_cost=args.target_max_cost,
         target_min_association_margin=args.target_min_margin,
     )
+    runtime_paths = resolve_runtime_paths(runtime_config)
+    print(
+        f"Loading profile={args.profile}, image={args.image_size}, "
+        f"temporal_batch={args.temporal_batch_size}, source={args.source}, "
+        f"detection={'prefetch' if args.nonblocking_detection else 'inline'}, "
+        f"person_selection={args.person_selection}",
+        flush=True,
+    )
+    pipeline = create_pipeline(intrinsics, config=runtime_config)
+
+    # Open live inputs after model initialization so camera-side buffers cannot
+    # accumulate stale frames during the relatively expensive model load.
+    source = OpenCVInputAdapter(
+        args.source,
+        backend=args.backend,
+        width=args.camera_width,
+        height=args.camera_height,
+        fps=args.camera_fps,
+        fourcc=args.camera_fourcc,
+        realtime_playback=not args.no_realtime_playback,
+    )
+    source_fps = source.fps
+    source_frame_size = source.frame_size
 
     stop_requested = False
     target_reset_requested = False
@@ -350,9 +327,10 @@ def main() -> int:
             flush=True,
         )
 
+    pipeline_started = False
     try:
-        first_frame, _ = source.get_frame()
-        if first_frame is None:
+        first_frame, first_timestamp_ns = source.read()
+        if first_frame is None or first_timestamp_ns is None:
             raise RuntimeError("Video source ended before warmup")
         if args.warmup_iterations:
             print(f"Warming up with {args.warmup_iterations} live-shaped frame(s)...")
@@ -364,6 +342,10 @@ def main() -> int:
                 )
 
         pipeline.start()
+        pipeline_started = True
+        if not args.warmup_iterations:
+            source.pace(first_timestamp_ns)
+            pipeline.submit_frame(first_frame, first_timestamp_ns)
         last_log = time.monotonic()
         while pipeline.is_running and not stop_requested:
             if target_reset_requested:
@@ -372,18 +354,22 @@ def main() -> int:
                 print(
                     "Target lock reset; waiting for an unambiguous target", flush=True
                 )
-            time.sleep(0.05)
+            image_rgb, timestamp_ns = source.read()
+            if image_rgb is None or timestamp_ns is None:
+                break
+            source.pace(timestamp_ns)
+            pipeline.submit_frame(image_rgb, timestamp_ns)
             now = time.monotonic()
             if now - last_log >= args.stats_interval:
                 stats = pipeline.metrics.snapshot()
                 print(
-                    "capture={capture_fps:.1f}fps skeleton={skeleton_fps:.1f}fps "
+                    "submit={submission_fps:.1f}fps skeleton={skeleton_fps:.1f}fps "
                     "detect/pose_p50={detect}/{pose}ms "
                     "latency_p50/p95={p50}/{p95}ms "
                     "overwritten={overwritten} no_person={no_person} "
                     "multi_person={multi_person} target_ambiguous={target_ambiguous} "
                     "target_lost={target_lost}".format(
-                        capture_fps=stats["capture_fps"],
+                        submission_fps=stats["submission_fps"],
                         skeleton_fps=stats["skeleton_fps"],
                         detect=format_number(stats["detection_p50_ms"]),
                         pose=format_number(stats["pose_p50_ms"]),
@@ -398,13 +384,23 @@ def main() -> int:
                     flush=True,
                 )
                 last_log = now
+        pipeline.close_input()
+        pipeline.wait()
     finally:
-        pipeline.stop()
+        if pipeline_started:
+            pipeline.stop()
+        source.close()
     pipeline.raise_if_failed()
 
     stats = pipeline.metrics.snapshot()
     print(json.dumps(stats, indent=2, allow_nan=True))
     if args.metrics_json:
+        from sam_3d_body.utils.tensorrt_manifest import (
+            load_engine_manifest,
+            manifest_path,
+            sha256_file,
+        )
+
         active_backbone_engine = os.environ.get("TRT_BACKBONE_PATH")
         backbone_manifest = (
             load_engine_manifest(active_backbone_engine)
@@ -423,7 +419,7 @@ def main() -> int:
                 ),
                 "build": backbone_manifest.get("build"),
             }
-        yolo_path = Path(args.yolo_engine)
+        yolo_path = runtime_paths.yolo_model
         yolo_identity = (
             {
                 "engine_size_bytes": yolo_path.stat().st_size,
@@ -434,7 +430,7 @@ def main() -> int:
         )
         report = json_compatible(
             {
-                "schema_version": 2,
+                "schema_version": 3,
                 "configuration": {
                     "source": args.source,
                     "profile": args.profile,
@@ -449,7 +445,7 @@ def main() -> int:
                     "target_max_cost": args.target_max_cost,
                     "target_min_margin": args.target_min_margin,
                     "realtime_playback": not args.no_realtime_playback,
-                    "yolo_engine": args.yolo_engine,
+                    "yolo_engine": str(yolo_path),
                     "yolo_identity": yolo_identity,
                     "backbone_engine": active_backbone_engine,
                     "backbone_identity": backbone_identity,

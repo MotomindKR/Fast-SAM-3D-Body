@@ -56,9 +56,9 @@ synchronizes `.venv` automatically:
 nix develop
 ```
 
-The first entry can take a while: TensorRT downloads a large binary wheel, and
-Detectron2 compiles its C++/CUDA operators for the installed PyTorch and GPU
-architecture. Both results are cached, so later shell entries are fast.
+The first entry can take a while because PyTorch and TensorRT download large
+CUDA-enabled wheels. They are cached, so later shell entries are fast.
+Detectron2 is only built when the optional `legacy-vitdet` extra is requested.
 
 With direnv installed, `direnv allow` provides the same environment whenever
 you enter the repository. Run Python commands directly after entering the
@@ -107,6 +107,11 @@ For a headless, skeletal-only camera stream intended for robot retargeting, use
 pipeline and does not render a mesh or open a window. Setup, output schema,
 benchmarks, and in-process actor examples are in
 [`docs/skeleton_teleop.md`](docs/skeleton_teleop.md).
+The core is an installable uv path dependency whose only live input is a
+timestamped `uint8[H,W,3]` RGB NumPy matrix; camera and decoder ownership remain
+with the consuming application.
+Legacy SMPL conversion, RealSense, and ViTDet dependencies are optional extras
+and are not installed by this skeletal runtime path.
 The wrapper defaults to strict single-person input and also offers an opt-in
 multi-person target lock (`--person-selection track`) that rejects ambiguous
 identity changes and requires an explicit reset after target loss.

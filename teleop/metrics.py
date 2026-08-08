@@ -18,9 +18,9 @@ class PipelineMetrics:
 
         with self._lock:
             self.started_monotonic_ns = time.perf_counter_ns()
-            self.captured = 0
+            self.submitted = 0
             self.overwritten = 0
-            self.capture_overwritten = 0
+            self.input_overwritten = 0
             self.pose_overwritten = 0
             self.inferred = 0
             self.no_person = 0
@@ -67,9 +67,9 @@ class PipelineMetrics:
 
             return {
                 "elapsed_s": elapsed_s,
-                "captured": self.captured,
+                "submitted": self.submitted,
                 "overwritten": self.overwritten,
-                "capture_overwritten": self.capture_overwritten,
+                "input_overwritten": self.input_overwritten,
                 "pose_overwritten": self.pose_overwritten,
                 "inferred": self.inferred,
                 "no_person": self.no_person,
@@ -79,7 +79,7 @@ class PipelineMetrics:
                 "target_occluded": self.target_occluded,
                 "target_ambiguous": self.target_ambiguous,
                 "target_lost": self.target_lost,
-                "capture_fps": self.captured / elapsed_s,
+                "submission_fps": self.submitted / elapsed_s,
                 "skeleton_fps": self.inferred / elapsed_s,
                 "detection_p50_ms": percentile(detection, 50),
                 "detection_p95_ms": percentile(detection, 95),

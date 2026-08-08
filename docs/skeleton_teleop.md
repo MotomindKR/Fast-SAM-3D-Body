@@ -1,10 +1,11 @@
 # Low-latency skeleton teleoperation
 
-This wrapper accepts a camera, video file, or network stream and produces the
-model's native skeletal state directly in-process. It does not construct the
-final mesh, run the MHR-to-SMPL fitter, render, open a window, or provide a
-network transport. The default is a 65-joint body-and-hands subset;
-`--joint-set all` returns all 127 native MHR joints.
+The core library accepts timestamped RGB NumPy matrices and produces the
+model's native skeletal state directly in-process. It does not own a camera or
+decoder, construct the final mesh, run the MHR-to-SMPL fitter, render, open a
+window, or provide a network transport. The CLI below is an OpenCV example
+adapter. The default is a 65-joint body-and-hands subset; `--joint-set all`
+returns all 127 native MHR joints.
 
 ## Start a camera
 
@@ -61,11 +62,11 @@ Ambiguous and occluded frames produce no `SkeletonFrame`. After the target
 has been unmatched for `--target-max-gap-ms` (750 ms by default), tracking
 enters a terminal `LOST` state and will not silently acquire another person.
 Explicitly reset and reacquire with `kill -USR1 PID`, or call
-`pipeline.reset_target()` for
-an in-process integration. A reset also clears the causal pose filter so states
-from two people cannot be blended. This is short-term visual association, not a
-biometric re-identification system; similar-looking people, long occlusions,
-or abrupt camera cuts should be treated as unsafe by the robot controller.
+`pipeline.reset_target()` from an in-process integration. A reset also clears
+the causal pose filter so states from two people cannot be blended. This is
+short-term visual association, not a biometric re-identification system;
+similar-looking people, long occlusions, or abrupt camera cuts should be
+treated as unsafe by the robot controller.
 
 The default `balanced` profile is the recommended teleoperation setting. It
 keeps keypoint-prompt refinement enabled because disabling it caused a large
@@ -134,12 +135,12 @@ uses explicit, shape-keyed CUDA Graphs for the initial body/hand decoders and
 keypoint refinement, including temporal batches. Capture is absorbed by the
 four default warmup calls; unsupported or changed shapes use eager execution.
 
-The process reports capture rate, skeleton rate, detector and pose-stage time,
-dropped stale frames, and capture-to-output latency every two
+The process reports submission rate, skeleton rate, detector and pose-stage
+time, dropped stale frames, and submission-to-output latency every two
 seconds. Metrics split work into `detection_ms`, bounded waiting `queue_ms`, and
 `pose_ms`; `inference_ms` remains a compatibility alias for `pose_ms`. Crossing
 300 ms p95 emits a warning but does not fail the process. `--metrics-json PATH`
-writes the final configuration, metrics, source shape, and exact YOLO/backbone
+writes the final configuration, metrics, input shape, and exact YOLO/backbone
 identities as strict JSON.
 
 For repeatable matrices, use the benchmark driver. It launches a fresh process
@@ -171,26 +172,88 @@ decoder.
 
 ## Embed in a robot actor
 
-The `teleop` pipeline is an in-process library and does not import or expose a
-messaging transport. The recommended actor interface is the bounded pull
-iterator:
+Reference this checkout as an editable path dependency from the consuming uv
+project:
+
+```toml
+[project]
+dependencies = ["fast-sam-3d-body"]
+
+[tool.uv.sources]
+fast-sam-3d-body = { path = "../Fast-SAM-3D-Body", editable = true }
+```
+
+The consumer's Nix shell must still provide the CUDA/native environment. The
+Python package resolves default model and TensorRT paths from the referenced
+checkout rather than from the consumer's working directory.
+
+Call `create_pipeline()` before importing internal `sam_3d_body` model modules.
+Model profile and image-size switches are process-global and read during those
+imports, so use one model configuration per Python process.
+
+The core has one input operation:
 
 ```python
-from teleop.pipeline import SkeletonTeleopPipeline
+frame_id = pipeline.submit_frame(image_rgb, timestamp_ns)
+```
 
-pipeline = SkeletonTeleopPipeline(
-    estimator=estimator,
-    source=source,
-    camera_intrinsics=intrinsics,
-    person_selection="track",
+`image_rgb` must be `numpy.uint8[H,W,3]` in RGB order. One pipeline instance
+requires a fixed matrix shape and fixed camera intrinsics. `timestamp_ns` must
+be a non-negative integer nanosecond timestamp that strictly increases within
+the stream; its clock origin is otherwise arbitrary. Submission makes a
+defensive contiguous copy, does not wait for inference, and retains only the
+newest pending frame or complete temporal batch. The caller may therefore reuse
+its capture buffer as soon as `submit_frame()` returns.
+
+Construct the optimized estimator through the public lazy factory, then run
+the producer and output consumer concurrently:
+
+```python
+from threading import Thread
+
+from teleop import TeleopConfig, create_pipeline, load_camera_intrinsics
+
+intrinsics = load_camera_intrinsics("camera.json")
+pipeline = create_pipeline(
+    intrinsics,
+    config=TeleopConfig(
+        profile="balanced",
+        temporal_batch_size=1,
+        prefetch_detections=True,
+        person_selection="track",
+    ),
 )
+pipeline.warmup(warmup_image_rgb, iterations=4)
+
+def submit_video():
+    try:
+        for image_rgb, timestamp_ns in timestamped_rgb_frames:
+            pipeline.submit_frame(image_rgb, timestamp_ns)
+    finally:
+        pipeline.close_input()
 
 pipeline.start()
+producer = Thread(target=submit_video, daemon=True)
+producer.start()
 try:
     for skeleton in pipeline.iter_outputs():
         robot_actor.update(skeleton)
 finally:
     pipeline.stop()
+    producer.join()
+```
+
+Advanced callers that already own a compatible estimator may instantiate
+`SkeletonTeleopPipeline` directly:
+
+```python
+from teleop import SkeletonTeleopPipeline
+
+pipeline = SkeletonTeleopPipeline(
+    estimator=estimator,
+    camera_intrinsics=intrinsics,
+    person_selection="track",
+)
 ```
 
 `iter_outputs()` always yields the newest available result. If the actor is
@@ -201,7 +264,7 @@ For a control loop that owns its scheduling, call
 inference thread and therefore must return immediately; use the pull interface
 for blocking retargeting or control work.
 
-Each `SkeletonFrame` exposes these NumPy arrays directly:
+Each `SkeletonFrame` exposes these read-only `float32` NumPy arrays directly:
 
 | Field | Shape | Meaning |
 | --- | ---: | --- |
@@ -213,12 +276,13 @@ Each `SkeletonFrame` exposes these NumPy arrays directly:
 
 Positions use OpenCV camera coordinates: +x right, +y down, +z forward.
 Quaternions use `xyzw` order. The frame also includes joint names and parents,
-the root index, source/capture/output timestamps, tracking confidence, optional
-target `track_id`, association confidence, target age/state, stage timings, and
-latency. Local rotations and the exact native parent hierarchy are the normal
-inputs for robot retargeting; subtract the root position if the controller
-needs root-relative positions. Track IDs are unique only within one pipeline
-process and change after every explicit target reset.
+the root index, source/submission/output timestamps, tracking confidence,
+optional target `track_id`, association confidence, target age/state, stage
+timings, and submission-to-output latency. Local rotations and the exact native
+parent hierarchy are the normal inputs for robot retargeting; subtract the root
+position if the controller needs root-relative positions. Call `.copy()` before
+mutating an output array. Track IDs are unique only within one pipeline process
+and change after every explicit target reset.
 
 In the default `strict` mode, the wrapper deliberately rejects frames containing
 zero or multiple people. In `track` mode it still gives the pose model exactly
@@ -232,21 +296,22 @@ velocity, or emergency-stop checks.
 
 ## Latency design and measured result
 
-Capture and inference run on separate threads. The default uses a capacity-one
-slot: when inference is busy, a new frame overwrites the waiting frame. An
-opt-in temporal batch uses a bounded newest-frame deque of exactly the requested
-size and also overwrites stale frames. `--nonblocking-detection` adds one
-bounded detector worker: it prepares YOLO results for upcoming frames while the
-single pose worker processes the preceding frame or batch. It never launches
-two concurrent pose-model calls. Every stage remains bounded, so none of these
-modes creates an accumulating backlog. Filtering is causal and timestamp-aware
-and adds no frame queue; set `--smoothing-ms 0` to disable it.
+The consumer owns capture and calls the non-blocking submission method. The
+default uses a capacity-one slot: when inference is busy, a new matrix
+overwrites the waiting matrix. An opt-in temporal batch uses a bounded
+newest-frame deque of exactly the requested size and also overwrites stale
+frames. `--nonblocking-detection` adds one bounded detector worker: it prepares
+YOLO results for upcoming frames while the single pose worker processes the
+preceding frame or batch. It never launches two concurrent pose-model calls.
+Every stage remains bounded, so none of these modes creates an accumulating
+backlog. Filtering is causal and source-timestamp-aware and adds no frame queue;
+set `--smoothing-ms 0` to disable it.
 
 Lazy decoder CUDA Graph creation is serialized against detector launches. This
 matters when changing hand visibility introduces a decoder shape that warmup did
 not cover; steady-state graph replay and detector prefetch remain concurrent.
-Without this short capture guard, a real two-person replay could make TensorRT
-work invalidate CUDA Graph capture.
+Without this short CUDA Graph capture guard, a real two-person replay could
+make TensorRT work invalidate graph capture.
 
 The first occurrence of an unseen decoder shape still pays its one-time graph
 warmup/capture cost and can be a latency outlier; robot-side freshness checks
@@ -259,15 +324,19 @@ run with detector prefetch, strict mode and target locking produced 19.18 and
 19.30 FPS respectively; p95 latency was 97.65 and 97.98 ms. The difference is
 within normal run variance. A real-model two-person composite replay also
 confirmed that one selected detection reached pose on every output frame.
-At 384 pixels with batch 3 and detector prefetch, it produced 87 of 89 captured
-frames at 29.22 FPS with 163.01 ms p95 latency (the final two frames could not
-form a complete batch). These checks validate execution and overhead, not
-identity accuracy on a tracking benchmark.
+After moving capture outside the library, the timestamped-matrix API submitted
+89 frames and produced 87 at 29.40 FPS with 156.70 ms p95 latency at 384 pixels,
+batch 3, and detector prefetch. The preceding source-owned pipeline measured
+29.22 FPS and 163.01 ms on the same replay, so the new boundary introduced no
+measurable regression. The final two frames could not form a complete batch.
+These checks validate execution and overhead, not identity accuracy on a
+tracking benchmark.
 
-On an RTX 5090 with driver 595.84 (the host reports CUDA 13.2), PyTorch 2.7.1
-cu128, TensorRT 10.16, the repository example person, fixed supplied
-intrinsics, the direct in-process output interface, and the default four warmup
-iterations, a controlled six-second, 179-frame/30-FPS run measured:
+In an earlier controlled run on an RTX 5090 with driver 595.84 (the host reports
+CUDA 13.2), PyTorch 2.7.1 cu128, TensorRT 10.16, the repository example person,
+fixed supplied intrinsics, the direct in-process output interface, and the
+default four warmup iterations, a controlled six-second, 179-frame/30-FPS run
+measured:
 
 | Metric | Result |
 | --- | ---: |

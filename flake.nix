@@ -67,7 +67,7 @@
               export LD_LIBRARY_PATH="/run/opengl-driver/lib:$LD_LIBRARY_PATH"
             fi
 
-            uv python install
+            uv python install 3.11
             if [ "''${FAST_SAM_SKIP_SYNC:-0}" = "1" ]; then
               :
             elif [ -f uv.lock ]; then

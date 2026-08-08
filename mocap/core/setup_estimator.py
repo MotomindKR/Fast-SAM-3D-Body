@@ -11,7 +11,9 @@ DEFAULT_IMAGE_SIZE = 512
 def build_default_estimator(
     *,
     image_size=DEFAULT_IMAGE_SIZE,
-    yolo_model_path="checkpoints/yolo_pose/yolo11m-pose.engine",
+    checkpoint_path="./checkpoints/sam-3d-body-dinov3/model.ckpt",
+    mhr_path="./checkpoints/sam-3d-body-dinov3/assets/mhr_model.pt",
+    yolo_model_path="./checkpoints/yolo/yolo11m-pose.engine",
     fov_model_size="s",
     fov_resolution_level=0,
     fov_fixed_size=512,
@@ -29,9 +31,9 @@ def build_default_estimator(
     os.environ["FOV_FAST"] = "1" if fov_fast_mode else "0"
 
     model, model_cfg = load_sam_3d_body(
-        checkpoint_path="./checkpoints/sam-3d-body-dinov3/model.ckpt",
+        checkpoint_path=checkpoint_path,
         device=device,
-        mhr_path="./checkpoints/sam-3d-body-dinov3/assets/mhr_model.pt",
+        mhr_path=mhr_path,
     )
 
     human_detector = HumanDetector(

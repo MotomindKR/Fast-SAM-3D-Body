@@ -5,11 +5,13 @@ import os
 import pytest
 import torch
 
-from run_skeleton_teleop import (
-    build_parser,
+from run_skeleton_teleop import build_parser
+from teleop.runtime import (
+    TeleopConfig,
     configure_profile,
     default_backbone_engine,
     default_batched_backbone_engine,
+    resolve_runtime_paths,
 )
 from sam_3d_body.data.utils.gpu_batch import _stacked_pixel_grid, prepare_batch_gpu
 from sam_3d_body.models.backbones.dinov3_tensorrt import TRTDinov3Backbone
@@ -46,6 +48,20 @@ def test_profile_selects_engine_by_spatial_size(tmp_path, monkeypatch):
     assert environment["DECODER_CUDA_GRAPH"] == "1"
     assert environment["USE_TRT_BACKBONE"] == "0"
     assert "TRT_BACKBONE_PATH" not in environment
+
+
+def test_runtime_paths_do_not_depend_on_consumer_working_directory(
+    tmp_path, monkeypatch
+):
+    repository = tmp_path / "model-repository"
+    monkeypatch.chdir(tmp_path)
+    paths = resolve_runtime_paths(TeleopConfig(repository_root=repository))
+
+    assert paths.repository_root == repository
+    assert paths.model_checkpoint == (
+        repository / "checkpoints/sam-3d-body-dinov3/model.ckpt"
+    )
+    assert paths.yolo_model == repository / "checkpoints/yolo/yolo11m-pose.engine"
 
 
 def test_target_tracking_cli_defaults_and_validation():

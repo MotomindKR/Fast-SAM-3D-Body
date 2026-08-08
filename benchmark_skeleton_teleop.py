@@ -14,10 +14,10 @@ import sys
 import tempfile
 import time
 
-from run_skeleton_teleop import (
+from run_skeleton_teleop import image_size_argument
+from teleop.runtime import (
     default_backbone_engine,
     default_batched_backbone_engine,
-    image_size_argument,
 )
 
 ROOT = Path(__file__).resolve().parent

@@ -19,7 +19,13 @@ transport-free `teleop` skeletal pipeline. In the Nix/uv environment, install
 its optional dependency explicitly before using these scripts:
 
 ```bash
-uv sync --extra legacy-zmq
+uv sync --extra legacy-zmq --extra legacy-smpl
+```
+
+The optional RealSense recording helpers additionally require:
+
+```bash
+uv sync --extra legacy-zmq --extra legacy-smpl --extra legacy-realsense
 ```
 
 ### Single-View (single camera)

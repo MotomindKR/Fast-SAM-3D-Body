@@ -1,16 +1,17 @@
+[build-system]
+requires = ["setuptools>=77,<81"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "fast-sam-3d-body"
-version = "0.1.0"
-description = "Reproducible execution environment for Fast SAM 3D Body."
+version = "0.2.0"
+description = "Path-installable Fast SAM 3D Body skeletal teleoperation runtime."
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
   "appdirs",
   "braceexpand",
-  "chump",
-  "chumpy",
   "cython",
-  "detectron2 @ git+https://github.com/facebookresearch/detectron2.git@a1ce2f9",
   "dill",
   "einops",
   "fvcore",
@@ -34,7 +35,6 @@ dependencies = [
   "pandas",
   "pillow",
   "pycocotools",
-  "pyrealsense2",
   "pyrender",
   "pyrootutils",
   "pytorch-lightning",
@@ -44,7 +44,6 @@ dependencies = [
   "scipy",
   "seaborn",
   "setuptools<81",
-  "smplx",
   "tensorboard",
   "tensorrt-cu12==10.16.1.11",
   "tensorrt-cu12-bindings==10.16.1.11",
@@ -63,6 +62,11 @@ dependencies = [
 
 [project.optional-dependencies]
 legacy-zmq = ["pyzmq"]
+legacy-realsense = ["pyrealsense2"]
+legacy-smpl = ["chump", "chumpy", "smplx"]
+legacy-vitdet = [
+  "detectron2 @ git+https://github.com/facebookresearch/detectron2.git@a1ce2f9",
+]
 
 [dependency-groups]
 dev = [
@@ -78,7 +82,12 @@ environments = [
 required-environments = [
   "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
-package = false
+package = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["teleop*", "sam_3d_body*", "mocap*", "tools*"]
+namespaces = false
 
 [tool.uv.extra-build-dependencies]
 chumpy = ["pip", "setuptools"]

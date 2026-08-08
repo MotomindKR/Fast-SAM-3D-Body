@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import threading
 
 import numpy as np
 import pytest
@@ -11,11 +12,9 @@ from teleop.pipeline import (
     SkeletonTeleopPipeline,
     _LatestFrameBatchSlot,
     _LatestFrameSlot,
-    _timestamp_ns,
 )
 from teleop.skeleton import MHRSkeletonAdapter
 from teleop.tracking import PersonTargetTracker
-from teleop.types import VideoFrame
 
 
 def _person_keypoints(box):
@@ -135,7 +134,7 @@ def test_adapter_selects_joints_and_builds_local_rotations():
         },
         frame_id=7,
         source_timestamp_ns=10,
-        capture_monotonic_ns=20,
+        submit_monotonic_ns=20,
         output_monotonic_ns=30,
         inference_ms=4.0,
     )
@@ -166,7 +165,7 @@ def test_causal_filter_handles_quaternion_sign_and_timestamp():
         },
         frame_id=0,
         source_timestamp_ns=0,
-        capture_monotonic_ns=0,
+        submit_monotonic_ns=0,
         output_monotonic_ns=1,
         inference_ms=1.0,
     )
@@ -191,29 +190,24 @@ def test_causal_filter_handles_quaternion_sign_and_timestamp():
 
 def test_latest_frame_slot_overwrites_stale_frame():
     slot = _LatestFrameSlot()
-    image = np.zeros((2, 2, 3), dtype=np.uint8)
-    first = VideoFrame(image, 1, 1, 1)
-    second = VideoFrame(image, 2, 2, 2)
-    assert slot.put(first) is False
-    assert slot.put(second) is True
-    assert slot.get().frame_id == 2
+    assert slot.put(1) is False
+    assert slot.put(2) is True
+    assert slot.get() == 2
 
 
 def test_latest_frame_batch_slot_keeps_newest_complete_batch():
     slot = _LatestFrameBatchSlot(2)
-    image = np.zeros((2, 2, 3), dtype=np.uint8)
-    frames = [VideoFrame(image, index, index, index) for index in range(3)]
-
-    assert slot.put(frames[0]) is False
-    assert slot.put(frames[1]) is False
-    assert slot.put(frames[2]) is True
-    assert [frame.frame_id for frame in slot.get()] == [1, 2]
+    assert slot.put(0) is False
+    assert slot.put(1) is False
+    assert slot.put(2) is True
+    assert slot.get() == [1, 2]
 
 
-def test_timestamp_normalization():
-    assert _timestamp_ns(2.5) == 2_500_000_000
-    assert _timestamp_ns(2) == 2_000_000_000
-    assert _timestamp_ns(2_000_000_000_000) == 2_000_000_000_000
+def test_latest_frame_batch_slot_replaces_a_prefetched_batch_atomically():
+    slot = _LatestFrameBatchSlot(2)
+    assert slot.put_batch([0, 1]) == 0
+    assert slot.put_batch([2, 3]) == 2
+    assert slot.get() == [2, 3]
 
 
 def test_metrics_keep_detector_queue_and_pose_stages_separate():
@@ -242,14 +236,15 @@ def test_skeleton_metadata_describes_direct_output():
         },
         frame_id=3,
         source_timestamp_ns=10,
-        capture_monotonic_ns=20,
+        submit_monotonic_ns=20,
         output_monotonic_ns=30,
         inference_ms=4.0,
     )
     metadata = frame.metadata()
 
-    assert metadata["schema_version"] == 1
+    assert metadata["schema_version"] == 2
     assert metadata["frame_id"] == 3
+    assert metadata["submit_monotonic_ns"] == 20
     assert metadata["output_monotonic_ns"] == 30
     assert metadata["inference_ms"] == 4.0
     assert metadata["pose_ms"] == 4.0
@@ -260,26 +255,6 @@ def test_skeleton_metadata_describes_direct_output():
     assert "payloads" not in metadata
     np.testing.assert_array_equal(frame.joint_positions, positions)
     np.testing.assert_array_equal(frame.joint_confidence, [0.75, 0.75])
-
-
-class _FakeSource:
-    fps = 30.0
-
-    def __init__(self, frame_count: int):
-        self.frame_count = frame_count
-        self.index = 0
-        self.released = False
-
-    def get_frame(self):
-        if self.index >= self.frame_count:
-            return None, None
-        image = np.zeros((4, 4, 3), dtype=np.uint8)
-        timestamp = 1_000_000_000_000 + self.index * 33_333_333
-        self.index += 1
-        return image, timestamp
-
-    def release(self):
-        self.released = True
 
 
 class _FakeEstimator:
@@ -329,48 +304,61 @@ class _FakeMultiPersonEstimator(_FakePrefetchEstimator):
         return _detections([[0, 0, 3, 4], [3, 0, 4, 4]], scores=[0.95, 0.20])
 
 
-def test_pipeline_drains_latest_frame_and_closes_source():
-    source = _FakeSource(5)
+def _submit_test_frames(pipeline, frame_count):
+    for index in range(frame_count):
+        pipeline.submit_frame(
+            np.zeros((4, 4, 3), dtype=np.uint8),
+            1_000_000_000_000 + index * 33_333_333,
+        )
+
+
+def _run_test_pipeline(pipeline, frame_count):
+    pipeline.start()
+    try:
+        _submit_test_frames(pipeline, frame_count)
+        pipeline.close_input()
+        pipeline.wait()
+    finally:
+        pipeline.stop()
+
+
+def test_pipeline_drains_latest_submitted_matrix():
     received = []
     pipeline = SkeletonTeleopPipeline(
         estimator=_FakeEstimator(),
-        source=source,
         camera_intrinsics=np.eye(3, dtype=np.float32),
         on_skeleton=received.append,
         joint_set="all",
-        realtime_playback=False,
     )
-    pipeline.run()
+    _run_test_pipeline(pipeline, 5)
 
-    assert source.released
     assert received[-1].frame_id == 4
     assert received[-1].pose_ms is not None
     assert received[-1].queue_ms is not None
     stats = pipeline.metrics.snapshot()
-    assert stats["captured"] == 5
+    assert stats["submitted"] == 5
     assert stats["inferred"] == len(received)
+    assert stats["submission_fps"] > 0.0
     assert stats["skeleton_fps"] > 0.0
     assert stats["detection_p50_ms"] == pytest.approx(0.01)
     assert stats["pose_p50_ms"] == stats["inference_p50_ms"]
 
 
 def test_pipeline_outputs_can_be_consumed_without_a_callback():
-    source = _FakeSource(5)
     pipeline = SkeletonTeleopPipeline(
         estimator=_FakeEstimator(),
-        source=source,
         camera_intrinsics=np.eye(3, dtype=np.float32),
         joint_set="all",
-        realtime_playback=False,
     )
 
     pipeline.start()
     try:
+        _submit_test_frames(pipeline, 5)
+        pipeline.close_input()
         outputs = list(pipeline.iter_outputs(timeout_s=0.1))
     finally:
         pipeline.stop()
 
-    assert source.released
     assert outputs
     assert outputs[-1].frame_id == 4
     assert pipeline.wait_for_output(after_frame_id=-1, timeout_s=0).frame_id == 4
@@ -383,30 +371,30 @@ def test_pipeline_surfaces_inference_failure():
 
     pipeline = SkeletonTeleopPipeline(
         estimator=FailingEstimator(),
-        source=_FakeSource(1),
         camera_intrinsics=np.eye(3, dtype=np.float32),
         joint_set="all",
-        realtime_playback=False,
     )
-    with pytest.raises(RuntimeError, match="inference failed"):
-        pipeline.run()
+    pipeline.start()
+    try:
+        _submit_test_frames(pipeline, 1)
+        pipeline.close_input()
+        with pytest.raises(RuntimeError, match="inference failed"):
+            pipeline.wait()
+    finally:
+        pipeline.stop()
 
 
 def test_pipeline_processes_a_bounded_temporal_batch():
-    source = _FakeSource(4)
     received = []
     pipeline = SkeletonTeleopPipeline(
         estimator=_FakeBatchEstimator(),
-        source=source,
         camera_intrinsics=np.eye(3, dtype=np.float32),
         on_skeleton=received.append,
         joint_set="all",
-        realtime_playback=False,
         temporal_batch_size=2,
     )
-    pipeline.run()
+    _run_test_pipeline(pipeline, 4)
 
-    assert source.released
     assert len(received) in (2, 4)
     assert len(received) % 2 == 0
     assert [frame.frame_id for frame in received] == sorted(
@@ -416,22 +404,18 @@ def test_pipeline_processes_a_bounded_temporal_batch():
 
 
 def test_pipeline_prefetches_detections_without_losing_frame_order():
-    source = _FakeSource(4)
     received = []
     estimator = _FakePrefetchEstimator()
     pipeline = SkeletonTeleopPipeline(
         estimator=estimator,
-        source=source,
         camera_intrinsics=np.eye(3, dtype=np.float32),
         on_skeleton=received.append,
         joint_set="all",
-        realtime_playback=True,
         temporal_batch_size=2,
         prefetch_detections=True,
     )
-    pipeline.run()
+    _run_test_pipeline(pipeline, 4)
 
-    assert source.released
     assert len(received) in (2, 4)
     assert len(received) % 2 == 0
     assert [frame.frame_id for frame in received] == sorted(
@@ -445,11 +429,30 @@ def test_pipeline_prefetches_detections_without_losing_frame_order():
     assert received[-1].queue_ms is not None
 
 
+def test_pipeline_prefetch_safely_rejects_a_frame_without_a_person():
+    class NoPersonEstimator(_FakePrefetchEstimator):
+        def detect_one_image(self, _image, **_kwargs):
+            self.detected += 1
+            return _detections([])
+
+    received = []
+    pipeline = SkeletonTeleopPipeline(
+        estimator=NoPersonEstimator(),
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        on_skeleton=received.append,
+        joint_set="all",
+        prefetch_detections=True,
+    )
+    _run_test_pipeline(pipeline, 1)
+
+    assert not received
+    assert pipeline.metrics.snapshot()["no_person"] == 1
+
+
 def test_detection_prefetch_requires_single_person_safety():
     with pytest.raises(ValueError, match="strict single-person"):
         SkeletonTeleopPipeline(
             estimator=_FakePrefetchEstimator(),
-            source=_FakeSource(1),
             camera_intrinsics=np.eye(3, dtype=np.float32),
             joint_set="all",
             strict_single_person=False,
@@ -462,22 +465,19 @@ def test_detection_prefetch_requires_single_person_safety():
 def test_pipeline_tracks_one_consistent_target_in_multi_person_frames(
     prefetch_detections, temporal_batch_size
 ):
-    source = _FakeSource(4)
     received = []
     estimator = _FakeMultiPersonEstimator()
     pipeline = SkeletonTeleopPipeline(
         estimator=estimator,
-        source=source,
         camera_intrinsics=np.eye(3, dtype=np.float32),
         on_skeleton=received.append,
         joint_set="all",
-        realtime_playback=True,
         prefetch_detections=prefetch_detections,
         temporal_batch_size=temporal_batch_size,
         person_selection="track",
         target_init_strategy="confidence",
     )
-    pipeline.run()
+    _run_test_pipeline(pipeline, 4)
 
     assert received
     assert all(frame.track_id == 1 for frame in received)
@@ -486,3 +486,72 @@ def test_pipeline_tracks_one_consistent_target_in_multi_person_frames(
     assert estimator.used_detections == len(received)
     stats = pipeline.metrics.snapshot()
     assert stats["multi_person"] >= len(received)
+
+
+def test_submission_copies_input_and_outputs_are_read_only():
+    class BlockingEstimator(_FakeEstimator):
+        def __init__(self):
+            self.started = threading.Event()
+            self.resume = threading.Event()
+            self.observed_image = None
+
+        def process_one_image(self, image_rgb, *_args, **_kwargs):
+            self.started.set()
+            assert self.resume.wait(timeout=1.0)
+            self.observed_image = image_rgb.copy()
+            return super().process_one_image(image_rgb)
+
+    estimator = BlockingEstimator()
+    received = []
+    pipeline = SkeletonTeleopPipeline(
+        estimator=estimator,
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        on_skeleton=received.append,
+        joint_set="all",
+    )
+    caller_frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    pipeline.start()
+    try:
+        assert pipeline.submit_frame(caller_frame, 1) == 0
+        assert estimator.started.wait(timeout=1.0)
+        caller_frame.fill(255)
+        estimator.resume.set()
+        pipeline.close_input()
+        pipeline.wait()
+    finally:
+        pipeline.stop()
+
+    assert estimator.observed_image.max() == 0
+    assert received
+    assert not received[0].joint_positions.flags.writeable
+    with pytest.raises(ValueError):
+        received[0].joint_positions[0, 0] = 1.0
+
+
+def test_submission_contract_validates_matrix_shape_dtype_and_timestamp():
+    pipeline = SkeletonTeleopPipeline(
+        estimator=_FakeEstimator(),
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        joint_set="all",
+    )
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="start"):
+        pipeline.submit_frame(image, 1)
+
+    pipeline.start()
+    try:
+        pipeline.submit_frame(image, np.int64(1))
+        with pytest.raises(TypeError, match="integer"):
+            pipeline.submit_frame(image, 2.0)
+        with pytest.raises(ValueError, match="strictly increase"):
+            pipeline.submit_frame(image, 1)
+        with pytest.raises(ValueError, match="Input shape changed"):
+            pipeline.submit_frame(np.zeros((5, 4, 3), dtype=np.uint8), 2)
+        with pytest.raises(TypeError, match="uint8"):
+            pipeline.submit_frame(image.astype(np.float32), 2)
+        pipeline.close_input()
+        with pytest.raises(RuntimeError, match="not running|input is closed"):
+            pipeline.submit_frame(image, 2)
+        pipeline.wait()
+    finally:
+        pipeline.stop()
