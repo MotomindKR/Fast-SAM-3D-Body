@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+from collections import deque
+import threading
+import time
+
+import numpy as np
+
+
+class PipelineMetrics:
+    def __init__(self, history_size: int = 4096):
+        self._lock = threading.Lock()
+        self.history_size = history_size
+        self.reset()
+
+    def reset(self) -> None:
+        """Start a fresh measurement window after model warmup."""
+
+        with self._lock:
+            self.started_monotonic_ns = time.perf_counter_ns()
+            self.captured = 0
+            self.overwritten = 0
+            self.inferred = 0
+            self.published = 0
+            self.no_person = 0
+            self.multi_person = 0
+            self.publisher_dropped = 0
+            self.inference_ms = deque(maxlen=self.history_size)
+            self.latency_ms = deque(maxlen=self.history_size)
+
+    def increment(self, field: str, amount: int = 1) -> None:
+        with self._lock:
+            setattr(self, field, getattr(self, field) + amount)
+
+    def record(
+        self, inference_ms: float, latency_ms: float, *, published: bool = True
+    ) -> None:
+        with self._lock:
+            self.inferred += 1
+            if published:
+                self.published += 1
+            self.inference_ms.append(float(inference_ms))
+            self.latency_ms.append(float(latency_ms))
+
+    def snapshot(self) -> dict[str, float | int]:
+        with self._lock:
+            elapsed_s = max(
+                (time.perf_counter_ns() - self.started_monotonic_ns) / 1e9, 1e-9
+            )
+            inference = np.asarray(self.inference_ms, dtype=np.float64)
+            latency = np.asarray(self.latency_ms, dtype=np.float64)
+
+            def percentile(values: np.ndarray, value: float) -> float:
+                return (
+                    float(np.percentile(values, value)) if len(values) else float("nan")
+                )
+
+            return {
+                "elapsed_s": elapsed_s,
+                "captured": self.captured,
+                "overwritten": self.overwritten,
+                "inferred": self.inferred,
+                "published": self.published,
+                "no_person": self.no_person,
+                "multi_person": self.multi_person,
+                "publisher_dropped": self.publisher_dropped,
+                "capture_fps": self.captured / elapsed_s,
+                "publish_fps": self.published / elapsed_s,
+                "inference_p50_ms": percentile(inference, 50),
+                "inference_p95_ms": percentile(inference, 95),
+                "latency_p50_ms": percentile(latency, 50),
+                "latency_p95_ms": percentile(latency, 95),
+                "latency_p99_ms": percentile(latency, 99),
+            }

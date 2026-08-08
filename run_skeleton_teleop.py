@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Stream native MHR body/hand joints for low-latency robot teleoperation.
+
+This process is headless: it does not open an OpenCV or rendering window.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+import warnings
+
+DEFAULT_YOLO_ENGINE = "checkpoints/yolo/yolo11m-pose.engine"
+DEFAULT_BACKBONE_ENGINE = (
+    "checkpoints/sam-3d-body-dinov3/backbone_trt/backbone_dinov3_fp16.engine"
+)
+
+
+def configure_profile(profile: str, image_size: int, backbone_engine: str) -> None:
+    common = {
+        "IMG_SIZE": str(image_size),
+        "GPU_BODY_PREP": "1",
+        "GPU_HAND_PREP": "1",
+        "PARALLEL_DECODERS": "1",
+        "DEBUG_NAN": "0",
+        "DEBUG_HAND_PREP": "0",
+        "DEBUG_BACKBONE_INPUT": "0",
+        "INTERM_TIMING": "0",
+        "SAM3D_SYNC_TIMING": "0",
+        "SAM3D_VERBOSE": "0",
+        "MHR_USE_CUDA_GRAPH": "0",
+        "TRT_PERSISTENT_BUFFERS": "1",
+        "TRT_DEDICATED_STREAM": "1",
+        "TORCHINDUCTOR_CUDAGRAPH_TREES": "0",
+        "COMPILE_WARMUP_BATCH_SIZES": "1",
+        # On the RTX 5090/TensorRT path, decoder compilation measured slower
+        # than eager execution and adds a large first-frame stall.
+        "USE_COMPILE": "0",
+    }
+    profiles = {
+        "quality": {
+            "MHR_NO_CORRECTIVES": "0",
+            "SKIP_KEYPOINT_PROMPT": "0",
+            "KEYPOINT_PROMPT_INTERM_INTERVAL": "1",
+            "BODY_INTERM_PRED_LAYERS": "0,1,2,3",
+            "HAND_INTERM_PRED_LAYERS": "0,1,2,3",
+        },
+        "balanced": {
+            "MHR_NO_CORRECTIVES": "1",
+            "SKIP_KEYPOINT_PROMPT": "0",
+            "KEYPOINT_PROMPT_INTERM_INTERVAL": "1",
+            "BODY_INTERM_PRED_LAYERS": "0,1,2",
+            "HAND_INTERM_PRED_LAYERS": "0,1",
+        },
+        "fast": {
+            "MHR_NO_CORRECTIVES": "1",
+            "SKIP_KEYPOINT_PROMPT": "1",
+            "KEYPOINT_PROMPT_INTERM_INTERVAL": "999",
+            "BODY_INTERM_PRED_LAYERS": "0,1,2",
+            "HAND_INTERM_PRED_LAYERS": "0,1",
+        },
+    }
+    os.environ.update(common)
+    os.environ.update(profiles[profile])
+    if image_size == 512 and Path(backbone_engine).is_file():
+        os.environ["USE_TRT_BACKBONE"] = "1"
+        os.environ["TRT_BACKBONE_PATH"] = backbone_engine
+    else:
+        os.environ["USE_TRT_BACKBONE"] = "0"
+
+
+def format_number(value: float) -> str:
+    return "n/a" if not math.isfinite(value) else f"{value:.1f}"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Publish a low-latency native MHR skeleton from a video stream"
+    )
+    parser.add_argument(
+        "--source",
+        default="0",
+        help="OpenCV camera index, video path, RTSP URL, or GStreamer pipeline",
+    )
+    parser.add_argument("--backend", choices=("auto", "gstreamer"), default="auto")
+    parser.add_argument("--camera-width", type=int)
+    parser.add_argument("--camera-height", type=int)
+    parser.add_argument("--camera-fps", type=float)
+    parser.add_argument(
+        "--camera-fourcc",
+        help="Optional capture FourCC such as MJPG (mainly for USB cameras)",
+    )
+    parser.add_argument(
+        "--intrinsics",
+        required=True,
+        help="JSON containing camera_matrix or fx/fy/cx/cy",
+    )
+    parser.add_argument(
+        "--profile", choices=("quality", "balanced", "fast"), default="balanced"
+    )
+    parser.add_argument("--image-size", type=int, choices=(384, 448, 512), default=512)
+    parser.add_argument("--yolo-engine", default=DEFAULT_YOLO_ENGINE)
+    parser.add_argument("--backbone-engine", default=DEFAULT_BACKBONE_ENGINE)
+    parser.add_argument("--joint-set", choices=("teleop", "all"), default="teleop")
+    parser.add_argument("--bbox-threshold", type=float, default=0.5)
+    parser.add_argument("--smoothing-ms", type=float, default=35.0)
+    parser.add_argument("--warmup-iterations", type=int, default=4)
+    parser.add_argument("--address", default="tcp://*:5557")
+    parser.add_argument("--topic", default="skeleton")
+    parser.add_argument(
+        "--no-output",
+        action="store_true",
+        help="Run inference and metrics without opening a publisher socket",
+    )
+    parser.add_argument(
+        "--no-realtime-playback",
+        action="store_true",
+        help="Do not pace file input according to its timestamps",
+    )
+    parser.add_argument("--stats-interval", type=float, default=2.0)
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    configure_profile(args.profile, args.image_size, args.backbone_engine)
+    logging.getLogger("sam_3d_body.utils.checkpoint").setLevel(logging.ERROR)
+    warnings.filterwarnings("ignore", message="Momentum is not enabled")
+
+    # Import model modules only after the profile environment has been fixed.
+    from mocap.core.setup_estimator import build_default_estimator
+    from teleop.pipeline import SkeletonTeleopPipeline
+    from teleop.publishers import CallbackPublisher, ZMQSkeletonPublisher
+    from teleop.sources import OpenCVSource, load_camera_intrinsics
+
+    intrinsics = load_camera_intrinsics(args.intrinsics)
+
+    print(
+        f"Loading profile={args.profile}, image={args.image_size}, "
+        f"source={args.source}, output={'disabled' if args.no_output else args.address}",
+        flush=True,
+    )
+    estimator = build_default_estimator(
+        image_size=args.image_size,
+        yolo_model_path=args.yolo_engine,
+        enable_fov_estimator=False,
+    )
+    # Open live inputs after model initialization so camera-side buffers cannot
+    # accumulate stale frames during the relatively expensive model load.
+    source = OpenCVSource(
+        args.source,
+        backend=args.backend,
+        width=args.camera_width,
+        height=args.camera_height,
+        fps=args.camera_fps,
+        fourcc=args.camera_fourcc,
+    )
+    publisher = (
+        CallbackPublisher(lambda frame: None)
+        if args.no_output
+        else ZMQSkeletonPublisher(args.address, args.topic)
+    )
+    pipeline = SkeletonTeleopPipeline(
+        estimator=estimator,
+        source=source,
+        camera_intrinsics=intrinsics,
+        publisher=publisher,
+        joint_set=args.joint_set,
+        smoothing_time_constant_ms=args.smoothing_ms,
+        bbox_threshold=args.bbox_threshold,
+        realtime_playback=not args.no_realtime_playback,
+    )
+
+    stop_requested = False
+
+    def request_stop(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+
+    try:
+        first_frame, _ = source.get_frame()
+        if first_frame is None:
+            raise RuntimeError("Video source ended before warmup")
+        if args.warmup_iterations:
+            print(f"Warming up with {args.warmup_iterations} live-shaped frame(s)...")
+            if not pipeline.warmup(first_frame, args.warmup_iterations):
+                print(
+                    "WARNING: no person was detected in the warmup frame; "
+                    "the first tracked frame may have a startup stall",
+                    file=sys.stderr,
+                )
+
+        pipeline.start()
+        last_log = time.monotonic()
+        while pipeline.is_running and not stop_requested:
+            time.sleep(0.05)
+            now = time.monotonic()
+            if now - last_log >= args.stats_interval:
+                stats = pipeline.metrics.snapshot()
+                print(
+                    "capture={capture_fps:.1f}fps publish={publish_fps:.1f}fps "
+                    "infer_p50={infer}ms latency_p50/p95={p50}/{p95}ms "
+                    "overwritten={overwritten} no_person={no_person} "
+                    "multi_person={multi_person}".format(
+                        capture_fps=stats["capture_fps"],
+                        publish_fps=stats["publish_fps"],
+                        infer=format_number(stats["inference_p50_ms"]),
+                        p50=format_number(stats["latency_p50_ms"]),
+                        p95=format_number(stats["latency_p95_ms"]),
+                        overwritten=stats["overwritten"],
+                        no_person=stats["no_person"],
+                        multi_person=stats["multi_person"],
+                    ),
+                    flush=True,
+                )
+                last_log = now
+    finally:
+        pipeline.stop()
+    pipeline.raise_if_failed()
+
+    stats = pipeline.metrics.snapshot()
+    print(json.dumps(stats, indent=2, allow_nan=True))
+    if math.isfinite(float(stats["latency_p95_ms"])) and stats["latency_p95_ms"] > 300:
+        print(
+            "WARNING: measured p95 latency exceeded the 300 ms target", file=sys.stderr
+        )
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

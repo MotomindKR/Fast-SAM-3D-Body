@@ -1,10 +1,13 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import os
+import builtins
 from pathlib import Path
 
 import numpy as np
 import torch
+
+print = builtins.print if os.environ.get("SAM3D_VERBOSE", "1") == "1" else lambda *args, **kwargs: None
 
 
 class HumanDetector:
@@ -297,6 +300,7 @@ def run_yolo_pose(
 
     boxes_list = []
     keypoints_list = []
+    scores_list = []
 
     for result in results:
         if result.boxes is not None and len(result.boxes) > 0:
@@ -322,20 +326,25 @@ def run_yolo_pose(
             valid_mask = (confs >= bbox_thr) & (cls_ids == det_cat_id)
             xyxy = xyxy[valid_mask]
             kpts = kpts[valid_mask]
+            confs = confs[valid_mask]
 
             boxes_list.extend(xyxy)
             keypoints_list.extend(kpts)
+            scores_list.extend(confs)
 
     if len(boxes_list) == 0:
         if default_to_full_image:
             boxes = np.array([[0, 0, width, height]], dtype=np.float32)
             keypoints = np.zeros((1, 17, 3), dtype=np.float32)
+            scores = np.zeros((1,), dtype=np.float32)
         else:
             boxes = np.array([], dtype=np.float32).reshape(0, 4)
             keypoints = np.array([], dtype=np.float32).reshape(0, 17, 3)
+            scores = np.array([], dtype=np.float32)
     else:
         boxes = np.array(boxes_list, dtype=np.float32)
         keypoints = np.array(keypoints_list, dtype=np.float32)
+        scores = np.array(scores_list, dtype=np.float32)
 
     # Sort boxes and keypoints to keep consistent order
     if len(boxes) > 0:
@@ -344,6 +353,7 @@ def run_yolo_pose(
         )
         boxes = boxes[sorted_indices]
         keypoints = keypoints[sorted_indices]
+        scores = scores[sorted_indices]
 
     print(f"          [DEBUG] YOLO-Pose detected {len(boxes)} person(s)")
 
@@ -351,4 +361,5 @@ def run_yolo_pose(
     return {
         "boxes": boxes,
         "keypoints": keypoints,
+        "scores": scores,
     }

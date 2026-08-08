@@ -1,5 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 import time
+import os
+import builtins
 from typing import Optional, Union
 
 import cv2
@@ -16,8 +18,19 @@ from sam_3d_body.data.transforms import (
 
 from sam_3d_body.data.utils.io import load_image
 from sam_3d_body.data.utils.prepare_batch import prepare_batch
+from sam_3d_body.data.utils.gpu_batch import prepare_batch_gpu
 from sam_3d_body.utils import recursive_to
 from torchvision.transforms import ToTensor
+
+
+_RUNTIME_SYNC_TIMING = os.environ.get("SAM3D_SYNC_TIMING", "0") == "1"
+_USE_GPU_BODY_PREP = os.environ.get("GPU_BODY_PREP", "0") == "1"
+print = builtins.print if os.environ.get("SAM3D_VERBOSE", "1") == "1" else lambda *args, **kwargs: None
+
+
+def _timing_sync():
+    if _RUNTIME_SYNC_TIMING and torch.cuda.is_available():
+        torch.cuda.synchronize()
 
 
 class SAM3DBodyEstimator:
@@ -67,6 +80,18 @@ class SAM3DBodyEstimator:
                 TopdownAffine(input_size=self.cfg.MODEL.IMAGE_SIZE, use_udp=False),
                 VisionTransformWrapper(ToTensor()),
             ]
+        )
+
+        # MHR ships its exact skeleton metadata with the scripted model. Keep it
+        # alongside the estimator so streaming callers do not need a hard-coded
+        # or approximate joint mapping.
+        mhr_model = self.model.head_pose.mhr
+        self.mhr_joint_names = tuple(mhr_model.get_joint_names())
+        self.mhr_joint_parents = (
+            mhr_model.character_torch.skeleton.joint_parents.detach()
+            .cpu()
+            .numpy()
+            .astype(np.int32, copy=False)
         )
 
     def _warmup_cuda_graph(self):
@@ -203,6 +228,8 @@ class SAM3DBodyEstimator:
         use_mask: bool = False,
         inference_type: str = "full",
         hand_box_source: str = "body_decoder",  # "body_decoder" or "yolo_pose"
+        output_type: str = "full",
+        require_single_person: bool = False,
     ):
         """
         Perform model prediction in top-down format: assuming input is a full image.
@@ -222,7 +249,15 @@ class SAM3DBodyEstimator:
                 - body_decoder: use hand boxes from body decoder output (default)
                 - yolo_pose: use hand boxes computed from YOLO-Pose wrist keypoints
                   (requires detector to be yolo_pose type)
+            output_type:
+                - full: preserve the original mesh-oriented result dictionary
+                - skeleton: return only native MHR joints and tracking metadata
+            require_single_person: Return before model inference unless exactly
+                one person was detected. Intended for identity-safe teleoperation.
         """
+        if output_type not in {"full", "skeleton"}:
+            raise ValueError(f"Unsupported output_type: {output_type}")
+
         process_total_start = time.time()
         print("      [process_one_image] Starting...")
 
@@ -231,11 +266,6 @@ class SAM3DBodyEstimator:
         self.image_embeddings = None
         self.output = None
         self.prev_prompt = []
-        try:
-            torch.cuda.empty_cache()
-        except RuntimeError as e:
-            # If state is corrupted after CUDA Graph capture failure, skip empty_cache
-            print(f"        [process_one_image] Warning: empty_cache failed: {e}")
 
         t0 = time.time()
         if type(img) == str:
@@ -250,6 +280,7 @@ class SAM3DBodyEstimator:
         t0 = time.time()
         yolo_pose_keypoints = None  # Will be set if using yolo_pose detector
         yolo_pose_body_boxes = None
+        yolo_pose_scores = None
         if bboxes is not None:
             boxes = bboxes.reshape(-1, 4)
             self.is_crop = True
@@ -258,7 +289,7 @@ class SAM3DBodyEstimator:
                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
                 image_format = "bgr"
             print("Running object detector...")
-            torch.cuda.synchronize()
+            _timing_sync()
             detection_result = self.detector.run_human_detection(
                 img,
                 det_cat_id=det_cat_id,
@@ -266,12 +297,13 @@ class SAM3DBodyEstimator:
                 nms_thr=nms_thr,
                 default_to_full_image=False,
             )
-            torch.cuda.synchronize()
+            _timing_sync()
 
             # Handle yolo_pose detector which returns dict with boxes and keypoints
             if isinstance(detection_result, dict):
                 boxes = detection_result["boxes"]
                 yolo_pose_keypoints = detection_result.get("keypoints", None)
+                yolo_pose_scores = detection_result.get("scores", None)
                 yolo_pose_body_boxes = boxes.copy()  # Save body boxes for hand box computation
                 print(f"Found boxes: {boxes}")
                 if yolo_pose_keypoints is not None:
@@ -285,6 +317,10 @@ class SAM3DBodyEstimator:
             boxes = np.array([0, 0, width, height]).reshape(1, 4)
             self.is_crop = False
         print(f"        [process_one_image] human_detection: {time.time() - t0:.4f}s")
+
+        self.last_detection_count = len(boxes)
+        if require_single_person and self.last_detection_count != 1:
+            return []
 
         # If there are no detected humans, don't run prediction
         if len(boxes) == 0:
@@ -311,16 +347,31 @@ class SAM3DBodyEstimator:
         elif use_mask and self.sam is not None:
             print("Running SAM to get mask from bbox...")
             # Generate masks using SAM2
-            torch.cuda.synchronize()
+            _timing_sync()
             masks, masks_score = self.sam.run_sam(img, boxes)
-            torch.cuda.synchronize()
+            _timing_sync()
         else:
             masks, masks_score = None, None
         print(f"        [process_one_image] mask_processing: {time.time() - t0:.4f}s")
 
         #################### Construct batch data samples ####################
         t0 = time.time()
-        batch = prepare_batch(img, self.transform, boxes, masks, masks_score)
+        if (
+            _USE_GPU_BODY_PREP
+            and masks is None
+            and cam_int is not None
+            and torch.cuda.is_available()
+        ):
+            batch = prepare_batch_gpu(
+                img,
+                boxes,
+                torch.as_tensor(cam_int, dtype=torch.float32),
+                output_size=(self.cfg.MODEL.IMAGE_SIZE[1], self.cfg.MODEL.IMAGE_SIZE[0]),
+                padding=1.25,
+                device=self.device,
+            )
+        else:
+            batch = prepare_batch(img, self.transform, boxes, masks, masks_score)
         print(f"        [process_one_image] prepare_batch: {time.time() - t0:.4f}s")
 
         #################### Run model inference on an image ####################
@@ -339,18 +390,18 @@ class SAM3DBodyEstimator:
         elif self.fov_estimator is not None:
             print("Running FOV estimator ...")
             input_image = batch["img_ori"][0].data
-            torch.cuda.synchronize()
+            _timing_sync()
             cam_int = self.fov_estimator.get_cam_intrinsics(input_image).to(
                 batch["img"]
             )
-            torch.cuda.synchronize()
+            _timing_sync()
             batch["cam_int"] = cam_int.clone()
         else:
             cam_int = batch["cam_int"].clone()
         print(f"        [process_one_image] fov_estimation: {time.time() - t0:.4f}s")
 
         t0 = time.time()
-        torch.cuda.synchronize()
+        _timing_sync()
         outputs = self.model.run_inference(
             img,
             batch,
@@ -360,8 +411,9 @@ class SAM3DBodyEstimator:
             hand_box_source=hand_box_source,
             yolo_pose_keypoints=yolo_pose_keypoints,
             yolo_pose_body_boxes=yolo_pose_body_boxes,
+            skeleton_only=output_type == "skeleton",
         )
-        torch.cuda.synchronize()
+        _timing_sync()
         print(f"        [process_one_image] model_run_inference: {time.time() - t0:.4f}s")
         if inference_type == "full":
             pose_output, batch_lhand, batch_rhand, _, _ = outputs
@@ -370,6 +422,43 @@ class SAM3DBodyEstimator:
 
         t0 = time.time()
         out = pose_output["mhr"]
+        if output_type == "skeleton":
+            joint_positions = out["pred_joint_coords"] + out["pred_cam_t"][:, None, :]
+            joint_positions = joint_positions.detach().cpu().numpy()
+            joint_global_rotations = out["joint_global_rots"].detach().cpu().numpy()
+            root_translation = out["pred_cam_t"].detach().cpu().numpy()
+            root_rotation = out["global_rot"].detach().cpu().numpy()
+            batch_boxes = batch["bbox"][0].detach().cpu().numpy()
+
+            all_out = []
+            for idx in range(batch["img"].shape[1]):
+                if yolo_pose_scores is None:
+                    person_confidence = 1.0 if bboxes is not None else 0.0
+                else:
+                    person_confidence = float(yolo_pose_scores[idx])
+
+                keypoint_confidence = None
+                if yolo_pose_keypoints is not None:
+                    keypoint_confidence = np.asarray(
+                        yolo_pose_keypoints[idx, :, 2], dtype=np.float32
+                    )
+
+                all_out.append(
+                    {
+                        "bbox": batch_boxes[idx],
+                        "root_translation": root_translation[idx],
+                        "root_rotation_euler": root_rotation[idx],
+                        "joint_positions": joint_positions[idx],
+                        "joint_global_rotations": joint_global_rotations[idx],
+                        "person_confidence": person_confidence,
+                        "detector_keypoint_confidence": keypoint_confidence,
+                    }
+                )
+
+            print(f"        [process_one_image] skeleton_output: {time.time() - t0:.4f}s")
+            print(f"      [process_one_image] TOTAL: {time.time() - process_total_start:.4f}s")
+            return all_out
+
         out = recursive_to(out, "cpu")
         out = recursive_to(out, "numpy")
         all_out = []

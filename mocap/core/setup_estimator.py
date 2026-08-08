@@ -16,6 +16,7 @@ def build_default_estimator(
     fov_resolution_level=0,
     fov_fixed_size=512,
     fov_fast_mode=True,
+    enable_fov_estimator=True,
 ):
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -39,7 +40,9 @@ def build_default_estimator(
         model=yolo_model_path,
     )
 
-    fov_estimator = FOVEstimator(name="moge2", device=device)
+    fov_estimator = (
+        FOVEstimator(name="moge2", device=device) if enable_fov_estimator else None
+    )
 
     return SAM3DBodyEstimator(
         sam_3d_body_model=model,

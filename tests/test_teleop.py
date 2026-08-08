@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from teleop.filtering import CausalSkeletonFilter
+from teleop.pipeline import SkeletonTeleopPipeline, _LatestFrameSlot, _timestamp_ns
+from teleop.publishers import (
+    CallbackPublisher,
+    decode_skeleton_message,
+    encode_skeleton_message,
+)
+from teleop.skeleton import MHRSkeletonAdapter
+from teleop.types import VideoFrame
+
+
+def test_adapter_selects_joints_and_builds_local_rotations():
+    names = ("body_world", "root", "c_spine0", "c_spine1")
+    parents = np.array([-1, 0, 1, 2], dtype=np.int32)
+    adapter = MHRSkeletonAdapter(
+        names, parents, joint_set=("root", "c_spine0", "c_spine1")
+    )
+    positions = np.array([[0, 0, 0], [1, 2, 3], [1, 3, 3], [1, 4, 3]], dtype=np.float32)
+    rotations = np.broadcast_to(np.eye(3, dtype=np.float32), (4, 3, 3)).copy()
+    frame = adapter.convert(
+        {
+            "joint_positions": positions,
+            "joint_global_rotations": rotations,
+            "person_confidence": 0.9,
+            "detector_keypoint_confidence": None,
+        },
+        frame_id=7,
+        source_timestamp_ns=10,
+        capture_monotonic_ns=20,
+        publish_monotonic_ns=30,
+        inference_ms=4.0,
+    )
+
+    assert frame.joint_names == ("root", "c_spine0", "c_spine1")
+    np.testing.assert_array_equal(frame.joint_parents, [-1, 0, 1])
+    np.testing.assert_allclose(frame.root_translation, [1, 2, 3])
+    np.testing.assert_allclose(
+        np.abs(frame.local_joint_quaternions[0]), [1, 0, 0, 0], atol=1e-6
+    )
+    np.testing.assert_allclose(frame.local_joint_quaternions[1:, :3], 0, atol=1e-6)
+    np.testing.assert_allclose(
+        np.abs(frame.local_joint_quaternions[1:, 3]), 1, atol=1e-6
+    )
+
+
+def test_causal_filter_handles_quaternion_sign_and_timestamp():
+    names = ("body_world", "root")
+    parents = (-1, 0)
+    adapter = MHRSkeletonAdapter(names, parents, joint_set="all")
+    positions = np.zeros((2, 3), dtype=np.float32)
+    rotations = np.broadcast_to(np.eye(3, dtype=np.float32), (2, 3, 3)).copy()
+    first = adapter.convert(
+        {
+            "joint_positions": positions,
+            "joint_global_rotations": rotations,
+            "person_confidence": 1.0,
+        },
+        frame_id=0,
+        source_timestamp_ns=0,
+        capture_monotonic_ns=0,
+        publish_monotonic_ns=1,
+        inference_ms=1.0,
+    )
+    second = replace(
+        first,
+        frame_id=1,
+        source_timestamp_ns=100_000_000,
+        joint_positions=np.ones((2, 3), dtype=np.float32),
+        local_joint_quaternions=-first.local_joint_quaternions,
+        global_joint_quaternions=-first.global_joint_quaternions,
+    )
+    filtered = CausalSkeletonFilter(time_constant_ms=100)
+    assert filtered.update(first) is first
+    output = filtered.update(second)
+
+    expected_alpha = 1.0 - np.exp(-1.0)
+    np.testing.assert_allclose(output.joint_positions, expected_alpha, rtol=1e-6)
+    np.testing.assert_allclose(
+        output.local_joint_quaternions, first.local_joint_quaternions, atol=1e-6
+    )
+
+
+def test_latest_frame_slot_overwrites_stale_frame():
+    slot = _LatestFrameSlot()
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    first = VideoFrame(image, 1, 1, 1)
+    second = VideoFrame(image, 2, 2, 2)
+    assert slot.put(first) is False
+    assert slot.put(second) is True
+    assert slot.get().frame_id == 2
+
+
+def test_timestamp_normalization():
+    assert _timestamp_ns(2.5) == 2_500_000_000
+    assert _timestamp_ns(2) == 2_000_000_000
+    assert _timestamp_ns(2_000_000_000_000) == 2_000_000_000_000
+
+
+def test_binary_protocol_round_trip():
+    names = ("body_world", "root")
+    adapter = MHRSkeletonAdapter(names, (-1, 0), joint_set="all")
+    positions = np.arange(6, dtype=np.float32).reshape(2, 3)
+    rotations = np.broadcast_to(np.eye(3, dtype=np.float32), (2, 3, 3)).copy()
+    frame = adapter.convert(
+        {
+            "joint_positions": positions,
+            "joint_global_rotations": rotations,
+            "person_confidence": 0.75,
+        },
+        frame_id=3,
+        source_timestamp_ns=10,
+        capture_monotonic_ns=20,
+        publish_monotonic_ns=30,
+        inference_ms=4.0,
+    )
+    parts = [bytes(part) for part in encode_skeleton_message("pose", frame)]
+    decoded = decode_skeleton_message(parts)
+
+    assert decoded["topic"] == "pose"
+    assert decoded["metadata"]["frame_id"] == 3
+    np.testing.assert_array_equal(decoded["joint_positions"], positions)
+    np.testing.assert_array_equal(decoded["joint_confidence"], [0.75, 0.75])
+
+
+class _FakeSource:
+    fps = 30.0
+
+    def __init__(self, frame_count: int):
+        self.frame_count = frame_count
+        self.index = 0
+        self.released = False
+
+    def get_frame(self):
+        if self.index >= self.frame_count:
+            return None, None
+        image = np.zeros((4, 4, 3), dtype=np.uint8)
+        timestamp = 1_000_000_000 + self.index * 33_333_333
+        self.index += 1
+        return image, timestamp
+
+    def release(self):
+        self.released = True
+
+
+class _FakeEstimator:
+    mhr_joint_names = ("body_world", "root")
+    mhr_joint_parents = np.array([-1, 0], dtype=np.int32)
+
+    def process_one_image(self, *_args, **_kwargs):
+        return [
+            {
+                "joint_positions": np.zeros((2, 3), dtype=np.float32),
+                "joint_global_rotations": np.broadcast_to(
+                    np.eye(3, dtype=np.float32), (2, 3, 3)
+                ).copy(),
+                "person_confidence": 1.0,
+            }
+        ]
+
+
+def test_pipeline_drains_latest_frame_and_closes_source():
+    source = _FakeSource(5)
+    received = []
+    pipeline = SkeletonTeleopPipeline(
+        estimator=_FakeEstimator(),
+        source=source,
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        publisher=CallbackPublisher(received.append),
+        joint_set="all",
+        realtime_playback=False,
+    )
+    pipeline.run()
+
+    assert source.released
+    assert received[-1].frame_id == 4
+    assert pipeline.metrics.snapshot()["captured"] == 5
+
+
+def test_pipeline_surfaces_inference_failure():
+    class FailingEstimator(_FakeEstimator):
+        def process_one_image(self, *_args, **_kwargs):
+            raise RuntimeError("inference failed")
+
+    pipeline = SkeletonTeleopPipeline(
+        estimator=FailingEstimator(),
+        source=_FakeSource(1),
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        publisher=CallbackPublisher(lambda _frame: None),
+        joint_set="all",
+        realtime_playback=False,
+    )
+    with pytest.raises(RuntimeError, match="inference failed"):
+        pipeline.run()

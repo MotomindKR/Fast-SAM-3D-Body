@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import time
+import builtins
 from typing import Any, Dict, Optional, Tuple
 import os
 import numpy as np
@@ -10,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sam_3d_body.data.utils.prepare_batch import prepare_batch
+from sam_3d_body.data.utils.gpu_batch import _pixel_grid
 from sam_3d_body.models.decoders.prompt_encoder import PositionEmbeddingRandom
 from sam_3d_body.models.modules.mhr_utils import (
     euler_to_rotmat_XZY,
@@ -30,18 +32,25 @@ from .base_model import BaseModel
 
 
 logger = get_pylogger(__name__)
+print = builtins.print if os.environ.get("SAM3D_VERBOSE", "1") == "1" else lambda *args, **kwargs: None
 
 
 # IntermPred detailed timing control
 _INTERM_DETAIL_TIMING = os.environ.get("INTERM_TIMING", "0") == "1"
+_RUNTIME_SYNC_TIMING = os.environ.get("SAM3D_SYNC_TIMING", "0") == "1"
 _INTERM_TIMING_WARMUP = 3
 _INTERM_TIMING_COUNT = [0]  # Use list to simulate mutable reference
 
 
-def _sync_time():
-    """Synchronize CUDA and return current time."""
-    if torch.cuda.is_available():
+def _timing_sync():
+    """Synchronize only when detailed/profile timing was explicitly requested."""
+    if torch.cuda.is_available() and (_RUNTIME_SYNC_TIMING or _INTERM_DETAIL_TIMING):
         torch.cuda.synchronize()
+
+
+def _sync_time():
+    """Synchronize CUDA and return current time for detailed timing."""
+    _timing_sync()
     return time.perf_counter()
 
 
@@ -257,7 +266,10 @@ def _prepare_hand_batches_gpu(img, left_xyxy, right_xyxy, cam_int, output_size=(
         left_xyxy_flipped: flipped left hand bbox (numpy array)
     """
     out_h, out_w = output_size
-    H, W = img.shape[:2]
+    if isinstance(img, torch.Tensor) and img.ndim == 3 and img.shape[0] == 3:
+        H, W = img.shape[1:]
+    else:
+        H, W = img.shape[:2]
 
     # 1. Upload image to GPU (once)
     if isinstance(img, np.ndarray):
@@ -317,9 +329,7 @@ def _prepare_hand_batches_gpu(img, left_xyxy, right_xyxy, cam_int, output_size=(
     #   pixel = (norm + 1) * N / 2 - 0.5
 
     # Create output pixel coordinate grid (out_h, out_w)
-    dx = torch.arange(out_w, device=device, dtype=torch.float32)
-    dy = torch.arange(out_h, device=device, dtype=torch.float32)
-    grid_y, grid_x = torch.meshgrid(dy, dx, indexing='ij')  # (out_h, out_w) each
+    grid_x, grid_y = _pixel_grid(torch.device(device), out_h, out_w)
 
     # Expand to batch form (N, out_h, out_w)
     grid_x = grid_x.unsqueeze(0).expand(N, -1, -1)  # (N, out_h, out_w)
@@ -431,7 +441,7 @@ def _prepare_hand_batches_gpu(img, left_xyxy, right_xyxy, cam_int, output_size=(
         'cam_int': cam_int_gpu.clone(),
     }
 
-    return batch_lhand, batch_rhand, left_xyxy_flipped.cpu().numpy()
+    return batch_lhand, batch_rhand, left_xyxy_flipped
 
 
 # fmt: off
@@ -1923,7 +1933,7 @@ class SAM3DBody(BaseModel):
         This allows torch.compile to optimize across both decoder calls.
         """
         import os
-        _DEBUG_NAN_DECODERS = os.environ.get('DEBUG_NAN', '1') == '1'
+        _DEBUG_NAN_DECODERS = os.environ.get('DEBUG_NAN', '0') == '1'
 
         # DEBUG: Check inputs for NaN
         if _DEBUG_NAN_DECODERS:
@@ -2356,7 +2366,7 @@ class SAM3DBody(BaseModel):
         print(f"          [forward_pose_branch] ray_condition: {time.time() - t0:.4f}s")
 
         t0 = time.time()
-        torch.cuda.synchronize()
+        _timing_sync()
 
         print(f"          [DEBUG] FOV input image size: {x.shape[2]}x{x.shape[3]} (H x W)")
         print(f"          [DEBUG] Model: SAM3DBody-Backbone ({self.cfg.MODEL.BACKBONE.TYPE}), input_dtype: {x.dtype}, compute_dtype: {self.backbone_dtype}")
@@ -2364,7 +2374,7 @@ class SAM3DBody(BaseModel):
         image_embeddings = self.backbone(
             x.type(self.backbone_dtype), extra_embed=ray_cond
         )  # (B, C, H, W)
-        torch.cuda.synchronize()
+        _timing_sync()
         print(f"          [forward_pose_branch] backbone: {time.time() - t0:.4f}s")
 
         if isinstance(image_embeddings, tuple):
@@ -2407,7 +2417,7 @@ class SAM3DBody(BaseModel):
             # COMBINED DECODER EXECUTION - both body and hand in one call
             # ============================================================
             t0 = time.time()
-            torch.cuda.synchronize()
+            _timing_sync()
 
             # Run combined forward (can be torch.compiled for optimization)
             tokens_output, pose_output, tokens_output_hand, pose_output_hand = \
@@ -2421,7 +2431,7 @@ class SAM3DBody(BaseModel):
                     batch,
                 )
 
-            torch.cuda.synchronize()
+            _timing_sync()
             print(f"          [forward_pose_branch] forward_decoders_combined (body+hand): {time.time() - t0:.4f}s")
 
             # Handle list outputs
@@ -2433,7 +2443,7 @@ class SAM3DBody(BaseModel):
         elif need_body:
             # Only body decoder needed
             t0 = time.time()
-            torch.cuda.synchronize()
+            _timing_sync()
             # Mark step begin to avoid CUDA graph tensor reuse conflicts
             torch.compiler.cudagraph_mark_step_begin()
             tokens_output, pose_output = self.forward_decoder(
@@ -2444,7 +2454,7 @@ class SAM3DBody(BaseModel):
                 condition_info=condition_info[self.body_batch_idx],
                 batch=batch,
             )
-            torch.cuda.synchronize()
+            _timing_sync()
             print(f"          [forward_pose_branch] forward_decoder_body: {time.time() - t0:.4f}s")
             # When DO_INTERM_PREDS=True, pose_output is a list, take the last one
             # When DO_INTERM_PREDS=False, pose_output is already a dict
@@ -2454,7 +2464,7 @@ class SAM3DBody(BaseModel):
         elif need_hand:
             # Only hand decoder needed
             t0 = time.time()
-            torch.cuda.synchronize()
+            _timing_sync()
             # Mark step begin to avoid CUDA graph tensor reuse conflicts
             torch.compiler.cudagraph_mark_step_begin()
             tokens_output_hand, pose_output_hand = self.forward_decoder_hand(
@@ -2465,7 +2475,7 @@ class SAM3DBody(BaseModel):
                 condition_info=condition_info[self.hand_batch_idx],
                 batch=batch,
             )
-            torch.cuda.synchronize()
+            _timing_sync()
             print(f"          [forward_pose_branch] forward_decoder_hand: {time.time() - t0:.4f}s")
             # When DO_INTERM_PREDS=True, pose_output_hand is a list, take the last one
             # When DO_INTERM_PREDS=False, pose_output_hand is already a dict
@@ -2562,6 +2572,7 @@ class SAM3DBody(BaseModel):
         yolo_pose_keypoints: Optional[np.ndarray] = None,  # YOLO-Pose keypoints [N, 17, 3]
         yolo_pose_body_boxes: Optional[np.ndarray] = None,  # YOLO-Pose body boxes [N, 4]
         parallel_decoders: bool = True,  # Enable merged batch execution for shared backbone
+        skeleton_only: bool = False,
     ):
         """
         Run 3DB inference (optionally with hand detector).
@@ -2587,24 +2598,24 @@ class SAM3DBody(BaseModel):
         print("        [run_inference] Starting...")
 
         # DEBUG flag for NaN tracing
-        _DEBUG_NAN = os.environ.get('DEBUG_NAN', '1') == '1'
+        _DEBUG_NAN = os.environ.get('DEBUG_NAN', '0') == '1'
 
         height, width = img.shape[:2]
         cam_int = batch["cam_int"].clone()
 
         if inference_type == "body":
             t0 = time.time()
-            torch.cuda.synchronize()
+            _timing_sync()
             pose_output = self.forward_step(batch, decoder_type="body")
-            torch.cuda.synchronize()
+            _timing_sync()
             print(f"          [run_inference] forward_step_body: {time.time() - t0:.4f}s")
             print(f"        [run_inference] TOTAL: {time.time() - run_inference_start:.4f}s")
             return pose_output
         elif inference_type == "hand":
             t0 = time.time()
-            torch.cuda.synchronize()
+            _timing_sync()
             pose_output = self.forward_step(batch, decoder_type="hand")
-            torch.cuda.synchronize()
+            _timing_sync()
             print(f"          [run_inference] forward_step_hand: {time.time() - t0:.4f}s")
             print(f"        [run_inference] TOTAL: {time.time() - run_inference_start:.4f}s")
             return pose_output
@@ -2642,7 +2653,7 @@ class SAM3DBody(BaseModel):
                 # GPU version: perform flip + crop + normalize on GPU
                 output_size = (self.cfg.MODEL.IMAGE_SIZE[1], self.cfg.MODEL.IMAGE_SIZE[0])  # (H, W)
                 batch_lhand, batch_rhand, left_xyxy_flipped = _prepare_hand_batches_gpu(
-                    img, left_xyxy, right_xyxy, cam_int,
+                    batch.get("_full_image_gpu", img), left_xyxy, right_xyxy, cam_int,
                     output_size=output_size,
                     padding=0.9,  # Consistent with GetBBoxCenterScale(padding=0.9)
                     device='cuda'
@@ -2711,13 +2722,13 @@ class SAM3DBody(BaseModel):
             # body_batch_idx routes body crops to body decoder
             # hand_batch_idx routes hand crops to hand decoder
             t_merged = time.time()
-            torch.cuda.synchronize()
+            _timing_sync()
             combined_output = self.forward_step_merged(
                 combined_batch,
                 body_batch_idx=list(range(num_persons)),
                 hand_batch_idx=list(range(num_persons, 3 * num_persons))
             )
-            torch.cuda.synchronize()
+            _timing_sync()
             print(f"          [run_inference] merged_forward (backbone + body_decoder + hand_decoder): {time.time() - t_merged:.4f}s")
 
             # Extract body output from combined output (include image_embeddings and condition_info for post-processing)
@@ -2738,7 +2749,7 @@ class SAM3DBody(BaseModel):
             merged_output = {"mhr_hand": combined_output["mhr_hand"]}
 
             # DEBUG: Check for NaN in outputs after merged forward
-            _DEBUG_NAN = True
+            _DEBUG_NAN = os.environ.get('DEBUG_NAN', '0') == '1'
             if _DEBUG_NAN:
                 def check_nan(tensor, name):
                     if tensor is not None and torch.isnan(tensor).any():
@@ -2773,9 +2784,9 @@ class SAM3DBody(BaseModel):
             # ============================================================
             # Step 1. For full-body inference, we first inference with the body decoder.
             t0 = time.time()
-            torch.cuda.synchronize()
+            _timing_sync()
             pose_output = self.forward_step(batch, decoder_type="body")
-            torch.cuda.synchronize()
+            _timing_sync()
             print(f"          [run_inference] step1_body_decoder: {time.time() - t0:.4f}s")
 
             # Get hand boxes - either from body decoder or YOLO-Pose
@@ -2818,9 +2829,9 @@ class SAM3DBody(BaseModel):
             ## Merge both hand batches and run single forward pass
             batch_hands = self._merge_hand_batches(batch_lhand, batch_rhand)
             self._initialize_batch(batch_hands)  # Re-initialize for merged batch [1, 2, ...]
-            torch.cuda.synchronize()
+            _timing_sync()
             merged_output = self.forward_step(batch_hands, decoder_type="hand")
-            torch.cuda.synchronize()
+            _timing_sync()
             print(f"          [run_inference] step2_hands_merged_decoder: {time.time() - t0:.4f}s")
 
         ## Split output back to left and right
@@ -2869,7 +2880,7 @@ class SAM3DBody(BaseModel):
         self._initialize_batch(batch)
 
         # Synchronize first to ensure all previous operations are complete
-        torch.cuda.synchronize()
+        _timing_sync()
         t0 = time.time()
         _ik_timing = {}
         _ik_detail = {}  # Finer-grained timing
@@ -3055,7 +3066,7 @@ class SAM3DBody(BaseModel):
                 keypoint_prompt[:, :, :2] + 0.5, min=0.0, max=1.0
             )  # [-0.5, 0.5] --> [0, 1]
 
-        torch.cuda.synchronize()
+        _timing_sync()
         _ik_detail['criteria_prep'] = (time.time() - t0) * 1000
 
         t_kp = time.time()
@@ -3065,7 +3076,7 @@ class SAM3DBody(BaseModel):
             pose_output, _ = self.run_keypoint_prompt(
                 batch, pose_output, keypoint_prompt
             )
-        torch.cuda.synchronize()
+        _timing_sync()
         _ik_detail['run_keypoint_prompt'] = (time.time() - t_kp) * 1000
 
         ##############################################################################
@@ -3094,7 +3105,7 @@ class SAM3DBody(BaseModel):
             + rhand_output["mhr_hand"]["shape"][:, 40:]
         ) / 2
 
-        torch.cuda.synchronize()
+        _timing_sync()
         _ik_detail['drop_in_hand'] = (time.time() - t_drop) * 1000
 
         ############################ Doing IK ############################
@@ -3111,7 +3122,7 @@ class SAM3DBody(BaseModel):
             expr_params=pose_output["mhr"]["face"],
             return_joint_rotations=True,
         )[1]
-        torch.cuda.synchronize()
+        _timing_sync()
         _ik_detail['mhr_fk'] = (time.time() - t_fk) * 1000
 
         t_ik_calc = time.time()
@@ -3200,7 +3211,7 @@ class SAM3DBody(BaseModel):
             / (valid_angle.squeeze(-1).sum(dim=1, keepdim=True) + 1e-8),
             pose_output["mhr"]["shape"][:, 40:],
         )
-        torch.cuda.synchronize()
+        _timing_sync()
         _ik_detail['ik_calc'] = (time.time() - t_ik_calc) * 1000
 
         ########################################################
@@ -3218,8 +3229,7 @@ class SAM3DBody(BaseModel):
                     print(f"          [DEBUG NaN] pose_output['mhr']['{k}']: contains NaN! shape={v.shape}")
 
         with torch.no_grad():
-            verts, j3d, jcoords, mhr_model_params, joint_global_rots = (
-                self.head_pose.mhr_forward(
+            mhr_output = self.head_pose.mhr_forward(
                     global_trans=pose_output["mhr"]["global_rot"] * 0,
                     global_rot=pose_output["mhr"]["global_rot"],
                     body_pose_params=pose_output["mhr"]["body_pose"],
@@ -3227,57 +3237,68 @@ class SAM3DBody(BaseModel):
                     scale_params=pose_output["mhr"]["scale"],
                     shape_params=pose_output["mhr"]["shape"],
                     expr_params=pose_output["mhr"]["face"],
-                    return_keypoints=True,
+                    return_keypoints=not skeleton_only,
                     return_joint_coords=True,
                     return_model_params=True,
                     return_joint_rotations=True,
+                    skeleton_only=skeleton_only,
                 )
-            )
-            j3d = j3d[:, :70]  # 308 --> 70 keypoints
-            verts[..., [1, 2]] *= -1  # Camera system difference
-            j3d[..., [1, 2]] *= -1  # Camera system difference
+
+            if skeleton_only:
+                verts, jcoords, mhr_model_params, joint_global_rots = mhr_output
+                j3d = None
+            else:
+                verts, j3d, jcoords, mhr_model_params, joint_global_rots = mhr_output
+                j3d = j3d[:, :70]  # 308 --> 70 keypoints
+                verts[..., [1, 2]] *= -1  # Camera system difference
+                j3d[..., [1, 2]] *= -1  # Camera system difference
             jcoords[..., [1, 2]] *= -1
 
             # DEBUG: Check for NaN in mhr_forward outputs
             if _DEBUG_NAN:
-                if torch.isnan(verts).any():
+                if verts is not None and torch.isnan(verts).any():
                     print(f"          [DEBUG NaN] verts after mhr_forward: contains NaN! shape={verts.shape}")
-                if torch.isnan(j3d).any():
+                if j3d is not None and torch.isnan(j3d).any():
                     print(f"          [DEBUG NaN] j3d after mhr_forward: contains NaN! shape={j3d.shape}")
 
-            pose_output["mhr"]["pred_keypoints_3d"] = j3d
+            if j3d is not None:
+                pose_output["mhr"]["pred_keypoints_3d"] = j3d
             pose_output["mhr"]["pred_vertices"] = verts
             pose_output["mhr"]["pred_joint_coords"] = jcoords
+            pose_output["mhr"]["joint_global_rots"] = joint_global_rots
             pose_output["mhr"]["pred_pose_raw"][
                 ...
             ] = 0  # pred_pose_raw is not valid anymore
             pose_output["mhr"]["mhr_model_params"] = mhr_model_params
-        torch.cuda.synchronize()
+        _timing_sync()
         _ik_timing['mhr_rerun'] = (time.time() - t_mhr) * 1000
 
         ########################################################
-        # Project to 2D
-        t_proj = time.time()
-        pred_keypoints_3d_proj = (
-            pose_output["mhr"]["pred_keypoints_3d"]
-            + pose_output["mhr"]["pred_cam_t"][:, None, :]
-        )
-        pred_keypoints_3d_proj[:, :, [0, 1]] *= pose_output["mhr"]["focal_length"][
-            :, None, None
-        ]
-        pred_keypoints_3d_proj[:, :, [0, 1]] = (
-            pred_keypoints_3d_proj[:, :, [0, 1]]
-            + torch.FloatTensor([width / 2, height / 2]).to(pred_keypoints_3d_proj)[
-                None, None, :
+        # The projection is only consumed by visualization/full-output callers.
+        if not skeleton_only:
+            t_proj = time.time()
+            pred_keypoints_3d_proj = (
+                pose_output["mhr"]["pred_keypoints_3d"]
+                + pose_output["mhr"]["pred_cam_t"][:, None, :]
+            )
+            pred_keypoints_3d_proj[:, :, [0, 1]] *= pose_output["mhr"]["focal_length"][
+                :, None, None
             ]
-            * pred_keypoints_3d_proj[:, :, [2]]
-        )
-        pred_keypoints_3d_proj[:, :, :2] = (
-            pred_keypoints_3d_proj[:, :, :2] / pred_keypoints_3d_proj[:, :, [2]]
-        )
-        pose_output["mhr"]["pred_keypoints_2d"] = pred_keypoints_3d_proj[:, :, :2]
-        torch.cuda.synchronize()
-        _ik_timing['projection'] = (time.time() - t_proj) * 1000
+            pred_keypoints_3d_proj[:, :, [0, 1]] = (
+                pred_keypoints_3d_proj[:, :, [0, 1]]
+                + torch.FloatTensor([width / 2, height / 2]).to(pred_keypoints_3d_proj)[
+                    None, None, :
+                ]
+                * pred_keypoints_3d_proj[:, :, [2]]
+            )
+            pred_keypoints_3d_proj[:, :, :2] = (
+                pred_keypoints_3d_proj[:, :, :2] / pred_keypoints_3d_proj[:, :, [2]]
+            )
+            pose_output["mhr"]["pred_keypoints_2d"] = pred_keypoints_3d_proj[:, :, :2]
+            _timing_sync()
+            _ik_timing['projection'] = (time.time() - t_proj) * 1000
+        else:
+            _ik_timing['projection'] = 0.0
 
         # Print IK timing
         print(f"  ┌─────────────────────────────────────────────────────────────")

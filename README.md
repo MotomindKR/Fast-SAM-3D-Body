@@ -102,6 +102,12 @@ checkpoints/
 bash run_demo.sh
 ```
 
+For a headless, skeletal-only camera stream intended for robot retargeting, use
+[`run_skeleton_teleop.py`](run_skeleton_teleop.py). It uses a latest-frame
+pipeline and does not render a mesh or open a window. Setup, packet format,
+benchmarks, and receiver examples are in
+[`docs/skeleton_teleop.md`](docs/skeleton_teleop.md).
+
 ### TensorRT Acceleration (Optional)
 
 ```bash

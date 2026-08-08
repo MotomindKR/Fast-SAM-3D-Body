@@ -3,6 +3,7 @@
 import os
 import time
 import warnings
+import builtins
 from typing import Optional
 
 import roma
@@ -11,6 +12,7 @@ import torch.nn as nn
 
 # MHRHead detailed timing control
 _MHR_DETAIL_TIMING = os.environ.get("INTERM_TIMING", "0") == "1"
+print = builtins.print if os.environ.get("SAM3D_VERBOSE", "1") == "1" else lambda *args, **kwargs: None
 _MHR_TIMING_WARMUP = 3
 _MHR_TIMING_COUNT = [0]  # Use list to simulate mutable reference
 
@@ -637,6 +639,7 @@ class MHRHead(nn.Module):
         scale_offsets=None,
         vertex_offsets=None,
         _do_timing=False,
+        skeleton_only=False,
     ):
         # ========== Use compiled version (if available) ==========
         # Conditions: compiled, no timing, no scale_offsets/vertex_offsets, no CUDA Graph
@@ -647,6 +650,7 @@ class MHRHead(nn.Module):
             and scale_offsets is None
             and vertex_offsets is None
             and not getattr(self, 'use_cuda_graph', False)
+            and not skeleton_only
         )
 
         if use_compiled:
@@ -732,7 +736,28 @@ class MHRHead(nn.Module):
         # CUDA Graph provides additional 4-6x speedup (by reducing kernel launch overhead)
         batch_size = shape_params.shape[0]
         supported_sizes = getattr(self, '_supported_batch_sizes', [1])
-        if getattr(self, 'use_cuda_graph', False) and batch_size in supported_sizes:
+        if skeleton_only:
+            if return_keypoints:
+                raise ValueError("return_keypoints is incompatible with skeleton_only")
+
+            # The public MHR forward always evaluates identity/pose blendshapes and
+            # skins all 18k vertices. Teleoperation only needs the skeleton state,
+            # so call the two underlying kinematic operations directly.
+            joint_parameter_input = torch.cat(
+                [model_params, torch.zeros_like(shape_params)], dim=1
+            )
+            joint_parameters = (
+                self.mhr.character_torch.model_parameters_to_joint_parameters(
+                    joint_parameter_input
+                )
+            )
+            curr_skel_state = (
+                self.mhr.character_torch.joint_parameters_to_skeleton_state(
+                    joint_parameters
+                )
+            )
+            curr_skinned_verts = None
+        elif getattr(self, 'use_cuda_graph', False) and batch_size in supported_sizes:
             # CUDA Graph supports batch_size in [1, 2] (body=1, hand=2)
             curr_skinned_verts, curr_skel_state = self._mhr_with_cuda_graph(
                 shape_params, model_params, expr_params
@@ -750,7 +775,8 @@ class MHRHead(nn.Module):
             curr_skel_state, [3, 4, 1], dim=2
         )
         # Use multiplication instead of division (faster)
-        curr_skinned_verts = curr_skinned_verts * 0.01
+        if curr_skinned_verts is not None:
+            curr_skinned_verts = curr_skinned_verts * 0.01
         curr_joint_coords = curr_joint_coords * 0.01
         # Use fast quaternion -> rotmat (faster than roma)
         curr_joint_rots = _fast_quat_to_rotmat(curr_joint_quats)

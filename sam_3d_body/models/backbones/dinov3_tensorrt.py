@@ -51,6 +51,10 @@ class TRTDinov3Backbone(nn.Module):
         self._engine = None
         self._context = None
         self._initialized = False
+        self._persistent_buffers = os.environ.get("TRT_PERSISTENT_BUFFERS", "0") == "1"
+        self._dedicated_stream_enabled = os.environ.get("TRT_DEDICATED_STREAM", "0") == "1"
+        self._buffer_cache = {}
+        self._execution_stream = None
 
     def _init_engine(self):
         """Initialize TensorRT engine (lazy loading)."""
@@ -78,6 +82,9 @@ class TRTDinov3Backbone(nn.Module):
         self.input_name = "input"
         self.output_name = "output"
 
+        if self._dedicated_stream_enabled:
+            self._execution_stream = torch.cuda.Stream()
+
         self._initialized = True
         print(f"[TRTDinov3Backbone] Engine loaded successfully")
 
@@ -99,26 +106,41 @@ class TRTDinov3Backbone(nn.Module):
         if not self._initialized:
             self._init_engine()
 
-        batch_size = x.shape[0]
-
         # Set input shape for dynamic batch
         self._context.set_input_shape(self.input_name, tuple(x.shape))
+        output_shape = tuple(self._context.get_tensor_shape(self.output_name))
+        if any(dimension < 0 for dimension in output_shape):
+            raise RuntimeError(f"TensorRT returned unresolved output shape: {output_shape}")
 
-        # Allocate output buffer (FP16)
-        output = torch.empty(
-            batch_size, self.embed_dim, self.output_size[0], self.output_size[1],
-            device=x.device, dtype=torch.float16
-        )
+        current_stream = torch.cuda.current_stream(x.device)
+        execution_stream = self._execution_stream or current_stream
+        if self._execution_stream is not None:
+            execution_stream.wait_stream(current_stream)
 
-        # Convert input to FP16 and ensure contiguous
-        x_fp16 = x.to(dtype=torch.float16).contiguous()
+        with torch.cuda.stream(execution_stream):
+            if self._persistent_buffers:
+                cache_key = (tuple(x.shape), output_shape, x.device)
+                buffers = self._buffer_cache.get(cache_key)
+                if buffers is None:
+                    buffers = (
+                        torch.empty(tuple(x.shape), device=x.device, dtype=torch.float16),
+                        torch.empty(output_shape, device=x.device, dtype=torch.float16),
+                    )
+                    self._buffer_cache[cache_key] = buffers
+                x_fp16, output = buffers
+                x_fp16.copy_(x, non_blocking=True)
+            else:
+                x_fp16 = x.to(dtype=torch.float16).contiguous()
+                output = torch.empty(output_shape, device=x.device, dtype=torch.float16)
 
-        # Set tensor addresses
-        self._context.set_tensor_address(self.input_name, x_fp16.data_ptr())
-        self._context.set_tensor_address(self.output_name, output.data_ptr())
+            self._context.set_tensor_address(self.input_name, x_fp16.data_ptr())
+            self._context.set_tensor_address(self.output_name, output.data_ptr())
+            succeeded = self._context.execute_async_v3(execution_stream.cuda_stream)
+            if not succeeded:
+                raise RuntimeError("TensorRT DINOv3 execution failed")
 
-        # Execute asynchronously (PyTorch will synchronize when needed)
-        self._context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        if self._execution_stream is not None:
+            current_stream.wait_stream(execution_stream)
 
         return output
 
