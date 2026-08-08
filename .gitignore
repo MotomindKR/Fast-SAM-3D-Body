@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.pyc
+.direnv/
+.uv-python/
+.venv/
 
 # Ignore large model files but keep configs
 checkpoints/**/*.ckpt
@@ -13,5 +16,7 @@ checkpoints/**/*.onnx
 checkpoints/**/*.trt
 checkpoints/**/*.plan
 checkpoints/**/*_trt/
+checkpoints/**/LICENSE
+checkpoints/**/README.md
 
-/output
+/output*/

@@ -45,6 +45,41 @@ bash setup_env.sh
 conda activate fast_sam_3d_body
 ```
 
+#### Nix + uv
+
+On x86_64 Linux, the repository also includes a Nix shell and a uv lockfile.
+Nix provides CUDA 12.8, the compiler, and native graphics libraries; uv manages
+the Python 3.11 environment. Entering the shell installs the pinned Python and
+synchronizes `.venv` automatically:
+
+```bash
+nix develop
+```
+
+The first entry can take a while: TensorRT downloads a large binary wheel, and
+Detectron2 compiles its C++/CUDA operators for the installed PyTorch and GPU
+architecture. Both results are cached, so later shell entries are fast.
+
+With direnv installed, `direnv allow` provides the same environment whenever
+you enter the repository. Run Python commands directly after entering the
+shell, or use `uv run`, for example:
+
+```bash
+uv run python -c "import torch; print(torch.cuda.is_available())"
+```
+
+The host still needs an NVIDIA driver compatible with CUDA 12.8. A newer driver
+that reports CUDA 13.x in `nvidia-smi` is backward-compatible and does not need
+to be downgraded: the Nix shell supplies the CUDA 12.8 compiler expected by the
+`torch` cu128 wheels. This is also new enough to support the RTX 5090's `sm_120`
+architecture. Do not compile extensions with a system CUDA 13.x toolkit. Model
+weights and TensorRT engines are deliberately excluded from the environment
+and must be downloaded or generated as described below.
+
+TensorRT is pinned to 10.16.1.11. TensorRT 11's FP16 exporter requires NVIDIA
+ModelOpt and PyTorch 2.8, while this environment uses the verified PyTorch
+2.7.1 cu128 stack.
+
 ### Checkpoints
 
 ```

@@ -1,0 +1,92 @@
+[project]
+name = "fast-sam-3d-body"
+version = "0.1.0"
+description = "Reproducible execution environment for Fast SAM 3D Body."
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "appdirs",
+  "braceexpand",
+  "chump",
+  "chumpy",
+  "cython",
+  "detectron2 @ git+https://github.com/facebookresearch/detectron2.git@a1ce2f9",
+  "dill",
+  "einops",
+  "fvcore",
+  "huggingface-hub",
+  "hydra-colorlog",
+  "hydra-core",
+  "hydra-submitit-launcher",
+  "joblib",
+  "jsonlines",
+  "loguru",
+  "matplotlib",
+  "moge @ git+https://github.com/microsoft/MoGe.git",
+  "networkx==3.2.1",
+  "numpy>=1.26,<2",
+  "nvtx",
+  "onnx",
+  "onnxruntime-gpu",
+  "onnxslim>=0.1.82",
+  "opencv-python<4.12",
+  "optree",
+  "pandas",
+  "pillow",
+  "pycocotools",
+  "pyrealsense2",
+  "pyrender",
+  "pyrootutils",
+  "pytorch-lightning",
+  "pyzmq",
+  "rich",
+  "roma",
+  "scikit-image",
+  "scipy",
+  "seaborn",
+  "setuptools<81",
+  "smplx",
+  "tensorboard",
+  "tensorrt-cu12==10.16.1.11",
+  "tensorrt-cu12-bindings==10.16.1.11",
+  "tensorrt-cu12-libs==10.16.1.11",
+  "timm",
+  "torch==2.7.1+cu128",
+  "torchvision==0.22.1+cu128",
+  "tqdm",
+  "trimesh",
+  "ultralytics",
+  "wandb",
+  "webdataset",
+  "xtcocotools",
+  "yacs",
+]
+
+[dependency-groups]
+dev = [
+  "black",
+  "pytest",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+environments = [
+  "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+required-environments = [
+  "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+package = false
+
+[tool.uv.extra-build-dependencies]
+chumpy = ["pip", "setuptools"]
+detectron2 = ["numpy>=1.26,<2", "torch==2.7.1+cu128"]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
