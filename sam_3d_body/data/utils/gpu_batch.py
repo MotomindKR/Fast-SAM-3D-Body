@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 _PIXEL_GRID_CACHE: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_STACKED_PIXEL_GRID_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
 
 
 def _pixel_grid(
@@ -19,6 +20,20 @@ def _pixel_grid(
         x = torch.arange(width, device=device, dtype=torch.float32)
         cached = torch.meshgrid(y, x, indexing="ij")[::-1]
         _PIXEL_GRID_CACHE[key] = cached
+    return cached
+
+
+def _stacked_pixel_grid(
+    device: torch.device, height: int, width: int
+) -> torch.Tensor:
+    """Return a cached ``(H, W, 2)`` float32 grid in ``(x, y)`` order."""
+
+    key = (str(device), height, width)
+    cached = _STACKED_PIXEL_GRID_CACHE.get(key)
+    if cached is None:
+        grid_x, grid_y = _pixel_grid(device, height, width)
+        cached = torch.stack((grid_x, grid_y), dim=-1)
+        _STACKED_PIXEL_GRID_CACHE[key] = cached
     return cached
 
 

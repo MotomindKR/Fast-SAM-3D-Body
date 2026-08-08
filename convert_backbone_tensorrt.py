@@ -7,10 +7,11 @@ Usage:
     python convert_backbone_tensorrt.py --convert_trt
     python convert_backbone_tensorrt.py --benchmark
     python convert_backbone_tensorrt.py --all
+    python convert_backbone_tensorrt.py --all --image-size 448
 
 The backbone accepts:
-    Input: [B, 3, 512, 512] RGB image (normalized)
-    Output: [B, 1280, 32, 32] feature map
+    Input: [B, 3, H, H] RGB image (normalized)
+    Output: [B, 1280, H/16, H/16] feature map
 
 
 
@@ -64,11 +65,29 @@ PATCH_SIZE = 16
 OUTPUT_SIZE = (32, 32)  # 512 / 16 = 32
 
 
+def configure_image_size(image_size):
+    """Select fixed spatial dimensions and non-destructive artifact names."""
+    global IMAGE_SIZE, OUTPUT_SIZE, ONNX_PATH, TRT_PATH_BF16, TRT_PATH_FP16, TRT_PATH
+
+    if image_size <= 0 or image_size % PATCH_SIZE:
+        raise ValueError(f"image size must be a positive multiple of {PATCH_SIZE}")
+
+    suffix = "" if image_size == 512 else f"_{image_size}"
+    IMAGE_SIZE = (image_size, image_size)
+    OUTPUT_SIZE = (image_size // PATCH_SIZE, image_size // PATCH_SIZE)
+    ONNX_PATH = os.path.join(TRT_OUTPUT_DIR, f"backbone_dinov3{suffix}.onnx")
+    TRT_PATH_BF16 = os.path.join(TRT_OUTPUT_DIR, f"backbone_dinov3{suffix}_bf16.engine")
+    TRT_PATH_FP16 = os.path.join(TRT_OUTPUT_DIR, f"backbone_dinov3{suffix}_fp16.engine")
+    TRT_PATH = TRT_PATH_FP16
+    os.environ["IMG_SIZE"] = str(image_size)
+
+
 class BackboneWrapper(nn.Module):
     """
     Wrapper for DINOv3 backbone that exposes a simple forward interface.
     This wraps the get_intermediate_layers call for ONNX export.
     """
+
     def __init__(self, encoder):
         super().__init__()
         self.encoder = encoder
@@ -137,10 +156,7 @@ def step1_export_onnx(backbone, batch_sizes=[1, 2, 4]):
     print("  Exporting to ONNX...")
 
     # Dynamic axes for batch dimension
-    dynamic_axes = {
-        "input": {0: "batch_size"},
-        "output": {0: "batch_size"}
-    }
+    dynamic_axes = {"input": {0: "batch_size"}, "output": {0: "batch_size"}}
 
     torch.onnx.export(
         wrapper,
@@ -159,8 +175,10 @@ def step1_export_onnx(backbone, batch_sizes=[1, 2, 4]):
     # Verify ONNX
     try:
         import onnx
-        model = onnx.load(ONNX_PATH)
-        onnx.checker.check_model(model)
+
+        # Passing the path lets ONNX validate models with >2 GB external data
+        # without trying to serialize the whole in-memory protobuf again.
+        onnx.checker.check_model(ONNX_PATH)
         print("  ONNX model verified!")
     except Exception as e:
         print(f"  Warning: ONNX verification failed: {e}")
@@ -183,7 +201,9 @@ def step2_convert_tensorrt(batch_sizes=[1, 2, 4]):
 
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    network = builder.create_network(
+        1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+    )
     parser = trt.OnnxParser(network, logger)
 
     # Parse ONNX (use parse_from_file for external data support)
@@ -228,7 +248,9 @@ def step2_convert_tensorrt(batch_sizes=[1, 2, 4]):
 
     # Set min/opt/max shapes for batch dimension
     min_batch = min(batch_sizes)
-    opt_batch = batch_sizes[len(batch_sizes) // 2] if len(batch_sizes) > 1 else batch_sizes[0]
+    opt_batch = (
+        batch_sizes[len(batch_sizes) // 2] if len(batch_sizes) > 1 else batch_sizes[0]
+    )
     max_batch = max(batch_sizes)
 
     profile.set_shape(
@@ -290,8 +312,12 @@ class TRTBackbone:
 
         # Allocate output buffer (FP16)
         output = torch.empty(
-            batch_size, EMBED_DIM, OUTPUT_SIZE[0], OUTPUT_SIZE[1],
-            device=x.device, dtype=torch.float16
+            batch_size,
+            EMBED_DIM,
+            OUTPUT_SIZE[0],
+            OUTPUT_SIZE[1],
+            device=x.device,
+            dtype=torch.float16,
         )
 
         # Set tensor addresses
@@ -338,7 +364,7 @@ def step3_benchmark(backbone):
 
         # TensorRT
         if os.path.exists(TRT_PATH):
-            print("  [TensorRT BF16]")
+            print("  [TensorRT FP16]")
             trt_backbone = TRTBackbone(TRT_PATH)
 
             # Warmup
@@ -371,12 +397,25 @@ def step3_benchmark(backbone):
 def main():
     parser = argparse.ArgumentParser(description="Convert DINOv3 Backbone to TensorRT")
     parser.add_argument("--export_onnx", action="store_true", help="Export to ONNX")
-    parser.add_argument("--convert_trt", action="store_true", help="Convert ONNX to TensorRT")
-    parser.add_argument("--benchmark", action="store_true", help="Benchmark PyTorch vs TensorRT")
+    parser.add_argument(
+        "--convert_trt", action="store_true", help="Convert ONNX to TensorRT"
+    )
+    parser.add_argument(
+        "--benchmark", action="store_true", help="Benchmark PyTorch vs TensorRT"
+    )
     parser.add_argument("--all", action="store_true", help="Run all steps")
-    parser.add_argument("--batch_sizes", type=str, default="1,2,4", help="Batch sizes for optimization")
+    parser.add_argument(
+        "--batch_sizes", type=str, default="1,2,4", help="Batch sizes for optimization"
+    )
+    parser.add_argument(
+        "--image-size",
+        type=int,
+        default=512,
+        help="Fixed square input size; must be divisible by 16 (default: 512)",
+    )
 
     args = parser.parse_args()
+    configure_image_size(args.image_size)
 
     batch_sizes = [int(x) for x in args.batch_sizes.split(",")]
 

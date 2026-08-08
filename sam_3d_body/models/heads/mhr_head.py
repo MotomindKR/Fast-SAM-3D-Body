@@ -363,8 +363,8 @@ class MHRHead(nn.Module):
         right_model_params = both_model_params[batch_size:]
 
         # Drop it in
-        full_pose_params[:, self.hand_joint_idxs_left] = left_model_params
-        full_pose_params[:, self.hand_joint_idxs_right] = right_model_params
+        full_pose_params.index_copy_(1, self.hand_joint_idxs_left, left_model_params)
+        full_pose_params.index_copy_(1, self.hand_joint_idxs_right, right_model_params)
 
         return full_pose_params  # B x 207
 
@@ -432,7 +432,7 @@ class MHRHead(nn.Module):
         pred_pose_cont = pred[:, count : count + self.body_cont_dim]
         count += self.body_cont_dim
         pred_pose_euler = compact_cont_to_model_params_body_fast(pred_pose_cont)
-        pred_pose_euler[:, mhr_param_hand_idxs] = 0
+        pred_pose_euler[:, mhr_param_hand_idxs[0] : mhr_param_hand_idxs[-1] + 1] = 0
         pred_pose_euler[:, -3:] = 0
 
         pred_shape = pred[:, count : count + self.num_shape_comps]
@@ -459,12 +459,12 @@ class MHRHead(nn.Module):
         j3d = j3d[:, :70]  # 308 --> 70 keypoints
         if verts is not None:
             verts = verts.clone()
-            verts[..., [1, 2]] *= -1  # Camera system difference
+            verts[..., 1:].mul_(-1)  # Camera system difference
         j3d = j3d.clone()
-        j3d[..., [1, 2]] *= -1
+        j3d[..., 1:].mul_(-1)
         if jcoords is not None:
             jcoords = jcoords.clone()
-            jcoords[..., [1, 2]] *= -1
+            jcoords[..., 1:].mul_(-1)
 
         return (global_rot_6d, global_rot_euler, pred_pose_cont, pred_pose_euler,
                 pred_shape, pred_scale, pred_hand, pred_face,
@@ -498,7 +498,7 @@ class MHRHead(nn.Module):
         pred_pose_cont = pred[:, count : count + self.body_cont_dim]
         count += self.body_cont_dim
         pred_pose_euler = compact_cont_to_model_params_body_fast(pred_pose_cont)
-        pred_pose_euler[:, mhr_param_hand_idxs] = 0
+        pred_pose_euler[:, mhr_param_hand_idxs[0] : mhr_param_hand_idxs[-1] + 1] = 0
         pred_pose_euler[:, -3:] = 0
 
         pred_shape = pred[:, count : count + self.num_shape_comps]
@@ -527,7 +527,7 @@ class MHRHead(nn.Module):
         # Skip verts/jcoords clone and coordinate flipping
         j3d = j3d[:, :70]  # 308 --> 70 keypoints
         j3d = j3d.clone()
-        j3d[..., [1, 2]] *= -1
+        j3d[..., 1:].mul_(-1)
 
         return (global_rot_6d, pred_pose_cont, j3d)
 
@@ -586,7 +586,7 @@ class MHRHead(nn.Module):
         model_params = torch.cat([full_pose_params, scales], dim=1)
 
         if self.enable_hand_model:
-            model_params[:, self.nonhand_param_idxs] = 0
+            model_params.index_fill_(1, self.nonhand_param_idxs, 0)
 
         # === mhr_call stage ===
         apply_correctives = getattr(self, 'apply_correctives', True)
@@ -726,7 +726,7 @@ class MHRHead(nn.Module):
 
         if self.enable_hand_model:
             # Zero out non-hand parameters
-            model_params[:, self.nonhand_param_idxs] = 0
+            model_params.index_fill_(1, self.nonhand_param_idxs, 0)
 
         if _do_timing:
             t_prep_params = _sync_time()
@@ -913,7 +913,7 @@ class MHRHead(nn.Module):
         pred_pose_euler = compact_cont_to_model_params_body_fast(pred_pose_cont)
 
         ### Zero-out hands (use index list instead of boolean mask for torch.compile compatibility)
-        pred_pose_euler[:, mhr_param_hand_idxs] = 0
+        pred_pose_euler[:, mhr_param_hand_idxs[0] : mhr_param_hand_idxs[-1] + 1] = 0
         ### Zero-out jaw
         pred_pose_euler[:, -3:] = 0
 
@@ -955,10 +955,10 @@ class MHRHead(nn.Module):
         j3d = j3d[:, :70]  # 308 --> 70 keypoints
 
         if verts is not None:
-            verts[..., [1, 2]] *= -1  # Camera system difference
-        j3d[..., [1, 2]] *= -1  # Camera system difference
+            verts[..., 1:].mul_(-1)  # Camera system difference
+        j3d[..., 1:].mul_(-1)  # Camera system difference
         if jcoords is not None:
-            jcoords[..., [1, 2]] *= -1
+            jcoords[..., 1:].mul_(-1)
 
         # Prep outputs
         output = {

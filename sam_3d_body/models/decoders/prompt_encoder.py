@@ -135,7 +135,11 @@ class PromptEncoder(nn.Module):
 
         Output shape [B, N, C], mask shape [B, N]
         """
-        assert points.min() >= 0 and points.max() <= 1
+        # Reducing a CUDA tensor to a Python bool is illegal during explicit
+        # CUDA Graph capture. Keep the validation on ordinary eager calls; the
+        # fixed graph path is warmed and validated before capture.
+        if not (points.is_cuda and torch.cuda.is_current_stream_capturing()):
+            assert points.min() >= 0 and points.max() <= 1
 
         # Ensure weights have been synced
         if not self._embeddings_synced:

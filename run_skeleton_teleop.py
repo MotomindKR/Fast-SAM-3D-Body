@@ -23,7 +23,19 @@ DEFAULT_BACKBONE_ENGINE = (
 )
 
 
-def configure_profile(profile: str, image_size: int, backbone_engine: str) -> None:
+def default_backbone_engine(image_size: int) -> str:
+    if image_size == 512:
+        return DEFAULT_BACKBONE_ENGINE
+    suffix = f"_{image_size}"
+    return (
+        "checkpoints/sam-3d-body-dinov3/backbone_trt/"
+        f"backbone_dinov3{suffix}_fp16.engine"
+    )
+
+
+def configure_profile(
+    profile: str, image_size: int, backbone_engine: str | None
+) -> None:
     common = {
         "IMG_SIZE": str(image_size),
         "GPU_BODY_PREP": "1",
@@ -46,6 +58,7 @@ def configure_profile(profile: str, image_size: int, backbone_engine: str) -> No
     }
     profiles = {
         "quality": {
+            "DECODER_CUDA_GRAPH": "0",
             "MHR_NO_CORRECTIVES": "0",
             "SKIP_KEYPOINT_PROMPT": "0",
             "KEYPOINT_PROMPT_INTERM_INTERVAL": "1",
@@ -53,6 +66,7 @@ def configure_profile(profile: str, image_size: int, backbone_engine: str) -> No
             "HAND_INTERM_PRED_LAYERS": "0,1,2,3",
         },
         "balanced": {
+            "DECODER_CUDA_GRAPH": "1",
             "MHR_NO_CORRECTIVES": "1",
             "SKIP_KEYPOINT_PROMPT": "0",
             "KEYPOINT_PROMPT_INTERM_INTERVAL": "1",
@@ -60,6 +74,7 @@ def configure_profile(profile: str, image_size: int, backbone_engine: str) -> No
             "HAND_INTERM_PRED_LAYERS": "0,1",
         },
         "fast": {
+            "DECODER_CUDA_GRAPH": "1",
             "MHR_NO_CORRECTIVES": "1",
             "SKIP_KEYPOINT_PROMPT": "1",
             "KEYPOINT_PROMPT_INTERM_INTERVAL": "999",
@@ -69,11 +84,13 @@ def configure_profile(profile: str, image_size: int, backbone_engine: str) -> No
     }
     os.environ.update(common)
     os.environ.update(profiles[profile])
-    if image_size == 512 and Path(backbone_engine).is_file():
+    backbone_engine = backbone_engine or default_backbone_engine(image_size)
+    if Path(backbone_engine).is_file():
         os.environ["USE_TRT_BACKBONE"] = "1"
         os.environ["TRT_BACKBONE_PATH"] = backbone_engine
     else:
         os.environ["USE_TRT_BACKBONE"] = "0"
+        os.environ.pop("TRT_BACKBONE_PATH", None)
 
 
 def format_number(value: float) -> str:
@@ -107,7 +124,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--image-size", type=int, choices=(384, 448, 512), default=512)
     parser.add_argument("--yolo-engine", default=DEFAULT_YOLO_ENGINE)
-    parser.add_argument("--backbone-engine", default=DEFAULT_BACKBONE_ENGINE)
+    parser.add_argument(
+        "--backbone-engine",
+        help="Matching TensorRT engine (auto-selected from --image-size by default)",
+    )
     parser.add_argument("--joint-set", choices=("teleop", "all"), default="teleop")
     parser.add_argument("--bbox-threshold", type=float, default=0.5)
     parser.add_argument("--smoothing-ms", type=float, default=35.0)

@@ -118,6 +118,9 @@ bash build_tensorrt.sh
 python convert_yolo_pose_trt.py --model yolo11m-pose.pt --imgsz 640 --half
 python convert_moge_encoder_trt.py --all
 python convert_backbone_tensorrt.py --all
+
+# Optional lower-latency 448x448 backbone (keeps the 512 engine intact)
+python convert_backbone_tensorrt.py --all --image-size 448
 ```
 
 All generated engines are stored under `./checkpoints/`.

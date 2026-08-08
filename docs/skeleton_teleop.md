@@ -41,12 +41,20 @@ person/pose alignment regression in testing. Available profiles are:
 | `balanced` | on | off | pruned | Recommended live profile |
 | `fast` | off | off | pruned | Experimental; alignment can fail |
 
-The supplied DINOv3 TensorRT engine has a fixed 512-pixel spatial shape, so
-`--image-size 512` uses it. Choosing 384 or 448 falls back to the PyTorch
-backbone and is not necessarily faster. Decoder `torch.compile` is disabled in
-these profiles: on this RTX 5090 test system it added about 40 seconds of
-startup/first-shape compilation and then measured 118 ms per frame versus
-about 89 ms without it.
+Each DINOv3 TensorRT engine has a fixed spatial shape. The wrapper automatically
+selects the matching 512 or 448 engine when it exists and otherwise falls back
+to PyTorch. Build the optional 448 engine without replacing the 512 engine:
+
+```bash
+python convert_backbone_tensorrt.py --all --image-size 448
+```
+
+Decoder `torch.compile` remains disabled: on this RTX 5090 test system it added
+about 40 seconds of startup/first-shape compilation and then measured 118 ms
+per frame versus about 89 ms without it. The fixed single-person path instead
+uses explicit CUDA Graphs for the initial body/hand decoders and keypoint
+refinement. Capture takes about 0.56 seconds once and is absorbed by the four
+default warmup frames; unsupported or changed shapes use eager execution.
 
 The process reports capture rate, publication rate, inference time, dropped
 stale frames, and capture-to-publication latency every two seconds. It exits
@@ -118,10 +126,10 @@ iterations, a controlled 90-frame/30-FPS run measured:
 | Metric | Result |
 | --- | ---: |
 | Capture rate | 29.12 FPS |
-| Published skeleton rate | 10.68 FPS |
-| Inference p50 / p95 | 88.90 / 95.89 ms |
-| Capture-to-publish p50 / p95 / p99 | 107.98 / 124.12 / 163.62 ms |
-| Captured / published / overwritten | 90 / 33 / 57 frames |
+| Published skeleton rate | 15.90 FPS |
+| Inference p50 / p95 | 60.46 / 63.82 ms |
+| Capture-to-publish p50 / p95 / p99 | 81.09 / 94.01 / 104.50 ms |
+| Captured / published / overwritten | 90 / 49 / 41 frames |
 
 These are host capture-to-publish measurements, not camera exposure-to-robot
 actuation measurements. Camera exposure, USB/network buffering, transport,
@@ -136,7 +144,9 @@ fallback-safe:
   mesh to the CPU;
 - batch body, left-hand, and right-hand crops within each frame;
 - prepare crops on the GPU and reuse the uploaded full image;
+- cache the invariant GPU ray-conditioning pixel lattice;
 - reuse TensorRT input/output buffers with explicit CUDA stream dependencies;
+- replay fixed-shape decoder CUDA Graphs to remove Python/kernel-launch gaps;
 - remove unconditional cache flushes and synchronization that serialized the
   hot path;
 - use calibrated intrinsics and skip the per-frame FOV network.
@@ -146,6 +156,39 @@ produced the same 127-joint skeleton state. GPU crop preparation reduced the
 measured path by about 31 ms; versus the original CPU transform, the example
 frame changed joints by 0.214 mm mean / 1.13 mm maximum and rotations by 0.050
 degrees mean / 0.236 degrees maximum.
+
+The cached ray lattice reduced an isolated same-process inference comparison
+from 126.56 to 100.80 ms and agreed with the original calculation to within
+`9.6e-7` in position and `2.2e-6` in rotation-matrix elements. With that cache
+in place, explicit decoder CUDA Graphs reduced the current 512-pixel balanced
+path from 88.56 ms mean to 61.19 ms mean. Alternating an image and its mirrored
+version confirmed that replay updates its inputs; graph/eager results differed
+by at most `8.4e-7` m and `2.1e-6` per rotation-matrix element.
+
+## 448-pixel speed/accuracy tradeoff
+
+The dedicated 448 TensorRT engine is a real 448x448 engine with a 28x28 feature
+map, not a 512 engine fed resized data. Fifteen steady runs on the repository
+example measured:
+
+| Backbone path | End-to-end p50 / p95 |
+| --- | ---: |
+| 512 TensorRT | 61.05 / 64.56 ms |
+| 448 TensorRT | 55.83 / 57.44 ms |
+| 448 PyTorch | 73.90 / 76.57 ms |
+
+At the same 448 resolution, TensorRT versus PyTorch differed by 0.287 mm mean
+joint position and 0.104 degrees mean joint rotation, showing that engine
+conversion itself is faithful. Resolution reduction was the material tradeoff:
+448 versus 512 TensorRT differed by 19.88 mm mean joint position, 5.81 degrees
+mean joint rotation, and 4.42 pixels mean after projection on this example.
+Consequently 512 remains the default; 448 is an opt-in throughput compromise,
+not a drop-in accuracy-equivalent profile.
+
+Decoder FP16 and BF16 were also rejected. In a round-robin isolated test, FP32
+averaged 98.56 ms, FP16 103.26 ms, and BF16 104.00 ms. FP16 introduced 1.00 mm
+mean position drift, while BF16 introduced 10.16 mm. The default therefore
+keeps decoder math in FP32 and obtains its speedup from CUDA Graph replay.
 
 ## Why temporal batches are not the live default
 
@@ -164,6 +207,6 @@ Those measurements predate the skeletal-only and GPU-preparation shortcuts,
 but they show the scheduling cost: batch 4 violates the 300 ms requirement,
 and batch 2 leaves little budget for capture, transport, retargeting, and robot
 control. The optimized single-frame wrapper now exceeds the old batch-4
-throughput while keeping p95 latency near 124 ms, so temporal batch size 1 is
+throughput while keeping p95 latency near 94 ms, so temporal batch size 1 is
 intentional. Offline processing can still use larger batches when throughput,
 not response time, is the objective.

@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sam_3d_body.data.utils.prepare_batch import prepare_batch
-from sam_3d_body.data.utils.gpu_batch import _pixel_grid
+from sam_3d_body.data.utils.gpu_batch import _pixel_grid, _stacked_pixel_grid
 from sam_3d_body.models.decoders.prompt_encoder import PositionEmbeddingRandom
 from sam_3d_body.models.modules.mhr_utils import (
     euler_to_rotmat_XZY,
@@ -20,6 +20,7 @@ from sam_3d_body.models.modules.mhr_utils import (
     rotmat_to_euler_XZY,
 )
 from sam_3d_body.utils import recursive_to
+from sam_3d_body.utils.cuda_graph import FixedShapeCudaGraph
 from sam_3d_body.utils.logging import get_pylogger
 
 from ..backbones import create_backbone
@@ -33,6 +34,18 @@ from .base_model import BaseModel
 
 logger = get_pylogger(__name__)
 print = builtins.print if os.environ.get("SAM3D_VERBOSE", "1") == "1" else lambda *args, **kwargs: None
+
+_DECODER_GRAPH_BATCH_KEYS = (
+    "img",
+    "ray_cond",
+    "ray_cond_hand",
+    "bbox_center",
+    "bbox_scale",
+    "ori_img_size",
+    "cam_int",
+    "affine_trans",
+    "img_size",
+)
 
 
 # IntermPred detailed timing control
@@ -857,7 +870,7 @@ class SAM3DBody(BaseModel):
         pred_keypoints_2d_depth = j3d_cam.reshape(batch_size, -1, 3)[:, :, 2]
 
         # === full_to_crop ===
-        pred_kps_cropped = torch.cat([pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, [-1]])], dim=-1)
+        pred_kps_cropped = torch.cat([pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, -1:])], dim=-1)
         pred_kps_cropped = pred_kps_cropped @ affine_trans.to(pred_kps_cropped).mT
         pred_kps_cropped = pred_kps_cropped[..., :2] / img_size.unsqueeze(1) - 0.5
 
@@ -922,7 +935,7 @@ class SAM3DBody(BaseModel):
         pred_keypoints_2d_depth = j3d_cam.reshape(batch_size, -1, 3)[:, :, 2]
 
         # === full_to_crop ===
-        pred_kps_cropped = torch.cat([pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, [-1]])], dim=-1)
+        pred_kps_cropped = torch.cat([pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, -1:])], dim=-1)
         pred_kps_cropped = pred_kps_cropped @ affine_trans.to(pred_kps_cropped).mT
         pred_kps_cropped = pred_kps_cropped[..., :2] / img_size.unsqueeze(1) - 0.5
 
@@ -986,7 +999,7 @@ class SAM3DBody(BaseModel):
         pred_keypoints_2d_depth = j3d_cam.reshape(batch_size, -1, 3)[:, :, 2]
 
         # === full_to_crop ===
-        pred_kps_cropped = torch.cat([pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, [-1]])], dim=-1)
+        pred_kps_cropped = torch.cat([pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, -1:])], dim=-1)
         pred_kps_cropped = pred_kps_cropped @ affine_trans.to(pred_kps_cropped).mT
         pred_kps_cropped = pred_kps_cropped[..., :2] / img_size.unsqueeze(1) - 0.5
 
@@ -1051,7 +1064,7 @@ class SAM3DBody(BaseModel):
         pred_keypoints_2d_depth = j3d_cam.reshape(batch_size, -1, 3)[:, :, 2]
 
         # === full_to_crop ===
-        pred_kps_cropped = torch.cat([pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, [-1]])], dim=-1)
+        pred_kps_cropped = torch.cat([pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, -1:])], dim=-1)
         pred_kps_cropped = pred_kps_cropped @ affine_trans.to(pred_kps_cropped).mT
         pred_kps_cropped = pred_kps_cropped[..., :2] / img_size.unsqueeze(1) - 0.5
 
@@ -1174,7 +1187,9 @@ class SAM3DBody(BaseModel):
             )
 
             token_augment = torch.zeros_like(token_embeddings)
-            token_augment[:, [num_pose_token]] = prev_embeddings
+            # A basic slice avoids constructing a CUDA index tensor at runtime,
+            # which also keeps this fixed-shape path CUDA Graph capturable.
+            token_augment[:, num_pose_token : num_pose_token + 1] = prev_embeddings
             token_augment[:, (num_pose_token + 1) :] = prompt_embeddings
             token_mask = None
 
@@ -1244,17 +1259,22 @@ class SAM3DBody(BaseModel):
                 )  # B x 3 + 70 + 70 x 1024
 
         # Optimization: pre-compute batch parameters needed by camera_project (avoid repeated computation in IntermPred)
-        _cached_bbox_center = self._flatten_person(batch["bbox_center"])[self.body_batch_idx]
-        _cached_bbox_scale = self._flatten_person(batch["bbox_scale"])[self.body_batch_idx, 0]
-        _cached_ori_img_size = self._flatten_person(batch["ori_img_size"])[self.body_batch_idx]
+        body_start = self.body_batch_idx[0]
+        body_count = len(self.body_batch_idx)
+        body_rows = slice(body_start, body_start + body_count)
+        if self.body_batch_idx != list(range(body_start, body_start + body_count)):
+            body_rows = self.body_batch_idx
+        _cached_bbox_center = self._flatten_person(batch["bbox_center"])[body_rows]
+        _cached_bbox_scale = self._flatten_person(batch["bbox_scale"])[body_rows, 0]
+        _cached_ori_img_size = self._flatten_person(batch["ori_img_size"])[body_rows]
         _cached_cam_int = self._flatten_person(
             batch["cam_int"]
             .unsqueeze(1)
             .expand(-1, batch["img"].shape[1], -1, -1)
             .contiguous()
-        )[self.body_batch_idx]
-        _cached_affine_trans = self._flatten_person(batch["affine_trans"])[self.body_batch_idx]
-        _cached_img_size = self._flatten_person(batch["img_size"])[self.body_batch_idx]
+        )[body_rows]
+        _cached_affine_trans = self._flatten_person(batch["affine_trans"])[body_rows]
+        _cached_img_size = self._flatten_person(batch["img_size"])[body_rows]
         _use_intrin_center = self.cfg.MODEL.DECODER.get("USE_INTRIN_CENTER", False)
 
         def token_to_pose_output_fn(tokens, prev_pose_output, layer_idx):
@@ -1411,7 +1431,7 @@ class SAM3DBody(BaseModel):
 
             # Get 2D KPS in crop (using pre-cached parameters)
             pred_kps = pose_output["pred_keypoints_2d"]
-            pred_kps_cropped = torch.cat([pred_kps, torch.ones_like(pred_kps[:, :, [-1]])], dim=-1)
+            pred_kps_cropped = torch.cat([pred_kps, torch.ones_like(pred_kps[:, :, -1:])], dim=-1)
             pred_kps_cropped = pred_kps_cropped @ _cached_affine_trans.to(pred_kps_cropped).mT
             pred_kps_cropped = pred_kps_cropped[..., :2] / _cached_img_size.unsqueeze(1) - 0.5
             pose_output["pred_keypoints_2d_cropped"] = pred_kps_cropped
@@ -1604,7 +1624,7 @@ class SAM3DBody(BaseModel):
             )
 
             token_augment = torch.zeros_like(token_embeddings)
-            token_augment[:, [num_pose_token]] = prev_embeddings
+            token_augment[:, num_pose_token : num_pose_token + 1] = prev_embeddings
             token_augment[:, (num_pose_token + 1) :] = prompt_embeddings
             token_mask = None
 
@@ -1676,14 +1696,19 @@ class SAM3DBody(BaseModel):
                 )  # B x 3 + 70 + 70 x 1024
 
         # Optimization: pre-compute batch parameters needed by camera_project_hand (avoid repeated computation in IntermPred)
-        _cached_hand_bbox_center = self._flatten_person(batch["bbox_center"])[self.hand_batch_idx]
-        _cached_hand_bbox_scale = self._flatten_person(batch["bbox_scale"])[self.hand_batch_idx, 0]
-        _cached_hand_ori_img_size = self._flatten_person(batch["ori_img_size"])[self.hand_batch_idx]
+        hand_start = self.hand_batch_idx[0]
+        hand_count = len(self.hand_batch_idx)
+        hand_rows = slice(hand_start, hand_start + hand_count)
+        if self.hand_batch_idx != list(range(hand_start, hand_start + hand_count)):
+            hand_rows = self.hand_batch_idx
+        _cached_hand_bbox_center = self._flatten_person(batch["bbox_center"])[hand_rows]
+        _cached_hand_bbox_scale = self._flatten_person(batch["bbox_scale"])[hand_rows, 0]
+        _cached_hand_ori_img_size = self._flatten_person(batch["ori_img_size"])[hand_rows]
         _cached_hand_cam_int = self._flatten_person(
             batch["cam_int"].unsqueeze(1).expand(-1, batch["img"].shape[1], -1, -1).contiguous()
-        )[self.hand_batch_idx]
-        _cached_hand_affine_trans = self._flatten_person(batch["affine_trans"])[self.hand_batch_idx]
-        _cached_hand_img_size = self._flatten_person(batch["img_size"])[self.hand_batch_idx]
+        )[hand_rows]
+        _cached_hand_affine_trans = self._flatten_person(batch["affine_trans"])[hand_rows]
+        _cached_hand_img_size = self._flatten_person(batch["img_size"])[hand_rows]
         _use_intrin_center_hand = self.cfg.MODEL.DECODER.get("USE_INTRIN_CENTER", False)
 
         # We're doing intermediate model predictions
@@ -1841,7 +1866,7 @@ class SAM3DBody(BaseModel):
 
             # Get 2D KPS in crop (using pre-cached parameters)
             pred_kps = pose_output["pred_keypoints_2d"]
-            pred_kps_cropped = torch.cat([pred_kps, torch.ones_like(pred_kps[:, :, [-1]])], dim=-1)
+            pred_kps_cropped = torch.cat([pred_kps, torch.ones_like(pred_kps[:, :, -1:])], dim=-1)
             pred_kps_cropped = pred_kps_cropped @ _cached_hand_affine_trans.to(pred_kps_cropped).mT
             pred_kps_cropped = pred_kps_cropped[..., :2] / _cached_hand_img_size.unsqueeze(1) - 0.5
             pose_output["pred_keypoints_2d_cropped"] = pred_kps_cropped
@@ -1919,6 +1944,55 @@ class SAM3DBody(BaseModel):
             return pose_token, pose_output
 
     def _forward_decoders_combined(
+        self,
+        body_embeddings: torch.Tensor,
+        body_keypoints: torch.Tensor,
+        body_condition: torch.Tensor,
+        hand_embeddings: torch.Tensor,
+        hand_keypoints: torch.Tensor,
+        hand_condition: torch.Tensor,
+        batch,
+    ):
+        inputs = (
+            body_embeddings,
+            body_keypoints,
+            body_condition,
+            hand_embeddings,
+            hand_keypoints,
+            hand_condition,
+        )
+        use_graph = (
+            os.environ.get("DECODER_CUDA_GRAPH", "0") == "1"
+            and not self.training
+            and body_embeddings.is_cuda
+            and body_embeddings.shape[0] == 1
+            and hand_embeddings.shape[0] == 2
+            and self.body_batch_idx == [0]
+            and self.hand_batch_idx == [1, 2]
+        )
+        if not use_graph:
+            return self._forward_decoders_combined_eager(*inputs, batch)
+
+        graph = getattr(self, "_combined_decoder_cuda_graph", None)
+        if graph is None:
+            graph = FixedShapeCudaGraph(
+                lambda static_inputs, static_batch: (
+                    self._forward_decoders_combined_eager(
+                        *static_inputs, static_batch
+                    )
+                ),
+                inputs,
+                batch,
+                batch_keys=_DECODER_GRAPH_BATCH_KEYS,
+                constant_batch_keys=("img",),
+            )
+            self._combined_decoder_cuda_graph = graph
+        elif not graph.matches(inputs, batch):
+            return self._forward_decoders_combined_eager(*inputs, batch)
+
+        return graph.replay(inputs, batch)
+
+    def _forward_decoders_combined_eager(
         self,
         body_embeddings: torch.Tensor,
         body_keypoints: torch.Tensor,
@@ -2143,7 +2217,7 @@ class SAM3DBody(BaseModel):
     ) -> torch.Tensor:
         """Convert full-image keypoints coordinates to crop and normalize to [-0.5. 0.5]"""
         pred_keypoints_2d_cropped = torch.cat(
-            [pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, [-1]])], dim=-1
+            [pred_keypoints_2d, torch.ones_like(pred_keypoints_2d[:, :, -1:])], dim=-1
         )
         if batch_idx is not None:
             affine_trans = self._flatten_person(batch["affine_trans"])[batch_idx].to(
@@ -2272,13 +2346,11 @@ class SAM3DBody(BaseModel):
 
     def get_ray_condition(self, batch):
         B, N, _, H, W = batch["img"].shape
-        meshgrid_xy = (
-            torch.stack(
-                torch.meshgrid(torch.arange(H), torch.arange(W), indexing="xy"), dim=2
-            )[None, None, :, :, :]
-            .repeat(B, N, 1, 1, 1)
-            .cuda()
-        )  # B x N x H x W x 2
+        # The pixel lattice is invariant for a fixed model input size. The
+        # original code rebuilt it on CPU, repeated it, and copied it to CUDA
+        # for every frame. Reuse one GPU tensor and broadcast its batch axes.
+        meshgrid_xy = _stacked_pixel_grid(batch["img"].device, H, W)
+        meshgrid_xy = meshgrid_xy[None, None].expand(B, N, -1, -1, -1)
         meshgrid_xy = (
             meshgrid_xy / batch["affine_trans"][:, :, None, None, [0, 1], [0, 1]]
         )
@@ -3029,14 +3101,16 @@ class SAM3DBody(BaseModel):
             dim=1,
         )
         keypoint_prompt = torch.cat(
-            [keypoint_prompt, keypoint_prompt[..., [-1]]], dim=-1
+            [keypoint_prompt, keypoint_prompt[..., -1:]], dim=-1
         )
         keypoint_prompt[:, 0, -1] = kps_right_wrist_idx
         keypoint_prompt[:, 1, -1] = kps_left_wrist_idx
         keypoint_prompt[:, 2, -1] = kps_right_elbow_idx
         keypoint_prompt[:, 3, -1] = kps_left_elbow_idx
 
-        if keypoint_prompt.shape[0] > 1:
+        fixed_prompt_shape = os.environ.get("DECODER_CUDA_GRAPH", "0") == "1"
+        has_valid_keypoint_prompt = True
+        if keypoint_prompt.shape[0] > 1 or fixed_prompt_shape:
             # Replace invalid keypoints to dummy prompts
             invalid_prompt = (
                 (keypoint_prompt[..., 0] < -0.5)
@@ -3051,6 +3125,10 @@ class SAM3DBody(BaseModel):
                 keypoint_prompt[:, :, :2] + 0.5, min=0.0, max=1.0
             )  # [-0.5, 0.5] --> [0, 1]
             keypoint_prompt = torch.where(invalid_prompt, dummy_prompt, keypoint_prompt)
+            if keypoint_prompt.shape[0] == 1:
+                # Preserve the eager single-person behavior: do not refine a
+                # frame when every hand-derived prompt is invalid.
+                has_valid_keypoint_prompt = bool((~invalid_prompt).any().item())
         else:
             # Only keep valid keypoints
             valid_keypoint = (
@@ -3065,6 +3143,7 @@ class SAM3DBody(BaseModel):
             keypoint_prompt[:, :, :2] = torch.clamp(
                 keypoint_prompt[:, :, :2] + 0.5, min=0.0, max=1.0
             )  # [-0.5, 0.5] --> [0, 1]
+            has_valid_keypoint_prompt = keypoint_prompt.numel() != 0
 
         _timing_sync()
         _ik_detail['criteria_prep'] = (time.time() - t0) * 1000
@@ -3072,7 +3151,7 @@ class SAM3DBody(BaseModel):
         t_kp = time.time()
         # Environment variable SKIP_KEYPOINT_PROMPT=1 can skip keypoint prompting (saves ~30ms)
         skip_kp_prompt = os.environ.get('SKIP_KEYPOINT_PROMPT', '0') == '1'
-        if not skip_kp_prompt and keypoint_prompt.numel() != 0:
+        if not skip_kp_prompt and has_valid_keypoint_prompt:
             pose_output, _ = self.run_keypoint_prompt(
                 batch, pose_output, keypoint_prompt
             )
@@ -3319,6 +3398,74 @@ class SAM3DBody(BaseModel):
 
         return pose_output, batch_lhand, batch_rhand, lhand_output, rhand_output
 
+    def _forward_keypoint_decoder(
+        self,
+        image_embeddings,
+        keypoints,
+        prev_estimate,
+        condition_info,
+        batch,
+        override_interm_interval,
+        override_interm_layers,
+    ):
+        inputs = (image_embeddings, keypoints, prev_estimate, condition_info)
+
+        def eager(static_inputs=inputs, static_batch=batch):
+            return self.forward_decoder(
+                static_inputs[0],
+                init_estimate=None,
+                keypoints=static_inputs[1],
+                prev_estimate=static_inputs[2],
+                condition_info=static_inputs[3],
+                batch=static_batch,
+                override_interm_interval=override_interm_interval,
+                override_interm_layers=override_interm_layers,
+            )
+
+        use_graph = (
+            os.environ.get("DECODER_CUDA_GRAPH", "0") == "1"
+            and not self.training
+            and image_embeddings.is_cuda
+            and image_embeddings.shape[0] == 1
+            and keypoints.shape == (1, 4, 3)
+            and self.body_batch_idx == [0]
+            and not self.hand_batch_idx
+        )
+        if not use_graph:
+            return eager()
+
+        options = (
+            override_interm_interval,
+            None
+            if override_interm_layers is None
+            else tuple(sorted(override_interm_layers)),
+        )
+        graph = getattr(self, "_keypoint_decoder_cuda_graph", None)
+        if graph is None:
+            batch_keys = tuple(
+                key
+                for key in _DECODER_GRAPH_BATCH_KEYS
+                if key != "ray_cond_hand" and key in batch
+            )
+            graph = FixedShapeCudaGraph(
+                lambda static_inputs, static_batch: eager(
+                    static_inputs, static_batch
+                ),
+                inputs,
+                batch,
+                batch_keys=batch_keys,
+                constant_batch_keys=("img",),
+            )
+            self._keypoint_decoder_cuda_graph = graph
+            self._keypoint_decoder_cuda_graph_options = options
+        elif (
+            getattr(self, "_keypoint_decoder_cuda_graph_options", None) != options
+            or not graph.matches(inputs, batch)
+        ):
+            return eager()
+
+        return graph.replay(inputs, batch)
+
     def run_keypoint_prompt(self, batch, output, keypoint_prompt):
         import os
         # Environment variables control IntermPred configuration for keypoint prompting
@@ -3357,15 +3504,14 @@ class SAM3DBody(BaseModel):
 
         # Mark step begin to avoid CUDA graph tensor reuse conflicts
         torch.compiler.cudagraph_mark_step_begin()
-        tokens_output, pose_output = self.forward_decoder(
+        tokens_output, pose_output = self._forward_keypoint_decoder(
             image_embeddings,
-            init_estimate=None,  # not recurring previous estimate
-            keypoints=keypoint_prompt,
-            prev_estimate=prev_estimate,
-            condition_info=condition_info,
-            batch=batch,
-            override_interm_interval=kp_interm_interval,  # Override IntermPred interval
-            override_interm_layers=kp_interm_layers,  # Override IntermPred layer list
+            keypoint_prompt,
+            prev_estimate,
+            condition_info,
+            batch,
+            kp_interm_interval,
+            kp_interm_layers,
         )
         pose_output = pose_output[-1]
 
@@ -3686,10 +3832,10 @@ class SAM3DBody(BaseModel):
         pred_keypoints_2d_depth = pose_output["pred_keypoints_2d_depth"].clone()
 
         pred_keypoints_2d_cropped = pred_keypoints_2d_cropped[
-            :, self.keypoint_embedding_idxs
+            :, : len(self.keypoint_embedding_idxs)
         ]
         pred_keypoints_2d_depth = pred_keypoints_2d_depth[
-            :, self.keypoint_embedding_idxs
+            :, : len(self.keypoint_embedding_idxs)
         ]
 
         # Get 2D KPS to be 0 ~ 1
@@ -3775,14 +3921,16 @@ class SAM3DBody(BaseModel):
         pred_keypoints_3d = (
             pred_keypoints_3d
             - (
-                pred_keypoints_3d[:, [self.pelvis_idx[0]], :]
-                + pred_keypoints_3d[:, [self.pelvis_idx[1]], :]
+                pred_keypoints_3d[:, self.pelvis_idx[0] : self.pelvis_idx[0] + 1, :]
+                + pred_keypoints_3d[:, self.pelvis_idx[1] : self.pelvis_idx[1] + 1, :]
             )
             / 2
         )
 
         # Get the kps we care about, _after_ pelvis norm (just in case idxs shift)
-        pred_keypoints_3d = pred_keypoints_3d[:, self.keypoint3d_embedding_idxs]
+        pred_keypoints_3d = pred_keypoints_3d[
+            :, : len(self.keypoint3d_embedding_idxs)
+        ]
 
         # Run through embedding MLP & put in
         token_augment = token_augment.clone()
@@ -3820,10 +3968,10 @@ class SAM3DBody(BaseModel):
         pred_keypoints_2d_depth = pose_output["pred_keypoints_2d_depth"].clone()
 
         pred_keypoints_2d_cropped = pred_keypoints_2d_cropped[
-            :, self.keypoint_embedding_idxs_hand
+            :, : len(self.keypoint_embedding_idxs_hand)
         ]
         pred_keypoints_2d_depth = pred_keypoints_2d_depth[
-            :, self.keypoint_embedding_idxs_hand
+            :, : len(self.keypoint_embedding_idxs_hand)
         ]
 
         # Get 2D KPS to be 0 ~ 1
@@ -3909,14 +4057,16 @@ class SAM3DBody(BaseModel):
         pred_keypoints_3d = (
             pred_keypoints_3d
             - (
-                pred_keypoints_3d[:, [self.pelvis_idx[0]], :]
-                + pred_keypoints_3d[:, [self.pelvis_idx[1]], :]
+                pred_keypoints_3d[:, self.pelvis_idx[0] : self.pelvis_idx[0] + 1, :]
+                + pred_keypoints_3d[:, self.pelvis_idx[1] : self.pelvis_idx[1] + 1, :]
             )
             / 2
         )
 
         # Get the kps we care about, _after_ pelvis norm (just in case idxs shift)
-        pred_keypoints_3d = pred_keypoints_3d[:, self.keypoint3d_embedding_idxs_hand]
+        pred_keypoints_3d = pred_keypoints_3d[
+            :, : len(self.keypoint3d_embedding_idxs_hand)
+        ]
 
         # Run through embedding MLP & put in
         token_augment = token_augment.clone()
