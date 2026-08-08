@@ -27,7 +27,7 @@ class SkeletonFrame:
     frame_id: int
     source_timestamp_ns: int
     capture_monotonic_ns: int
-    publish_monotonic_ns: int
+    output_monotonic_ns: int
     joint_names: tuple[str, ...]
     joint_parents: np.ndarray
     root_index: int
@@ -49,23 +49,23 @@ class SkeletonFrame:
 
     @property
     def latency_ms(self) -> float:
-        return (self.publish_monotonic_ns - self.capture_monotonic_ns) / 1e6
+        return (self.output_monotonic_ns - self.capture_monotonic_ns) / 1e6
 
     def metadata(self) -> dict[str, Any]:
-        """Return JSON-safe scalar/schema metadata; arrays remain binary payloads."""
+        """Return JSON-safe metadata for logging and control diagnostics."""
 
-        joint_count = len(self.joint_names)
         return {
-            "version": 1,
+            "schema_version": 1,
             "frame_id": self.frame_id,
             "source_timestamp_ns": self.source_timestamp_ns,
             "capture_monotonic_ns": self.capture_monotonic_ns,
-            "publish_monotonic_ns": self.publish_monotonic_ns,
+            "output_monotonic_ns": self.output_monotonic_ns,
             "coordinate_frame": self.coordinate_frame,
             "quaternion_order": "xyzw",
             "global_quaternion_semantics": "mhr_joint_frame_to_camera",
-            "local_quaternion_semantics": "joint_to_published_parent",
+            "local_quaternion_semantics": "joint_to_output_parent",
             "position_units": "meters",
+            "joint_count": len(self.joint_names),
             "joint_names": list(self.joint_names),
             "joint_parents": self.joint_parents.tolist(),
             "root_index": self.root_index,
@@ -80,12 +80,4 @@ class SkeletonFrame:
             "queue_ms": self.queue_ms,
             "pose_ms": self.pose_ms,
             "latency_ms": self.latency_ms,
-            "payload_dtype": "float32",
-            "payloads": [
-                {"name": "root_translation", "shape": [3]},
-                {"name": "joint_positions", "shape": [joint_count, 3]},
-                {"name": "local_joint_quaternions", "shape": [joint_count, 4]},
-                {"name": "global_joint_quaternions", "shape": [joint_count, 4]},
-                {"name": "joint_confidence", "shape": [joint_count]},
-            ],
         }

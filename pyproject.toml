@@ -38,7 +38,6 @@ dependencies = [
   "pyrender",
   "pyrootutils",
   "pytorch-lightning",
-  "pyzmq",
   "rich",
   "roma",
   "scikit-image",
@@ -61,6 +60,9 @@ dependencies = [
   "xtcocotools",
   "yacs",
 ]
+
+[project.optional-dependencies]
+legacy-zmq = ["pyzmq"]
 
 [dependency-groups]
 dev = [

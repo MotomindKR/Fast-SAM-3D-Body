@@ -14,6 +14,13 @@ This deployment uses [SONIC](https://nvlabs.github.io/GR00T-WholeBodyControl/) f
 ## Running the Publisher
 
 Start the pose publisher, which reads from a camera (or recorded video), runs Fast SAM 3D Body inference, and broadcasts SMPL pose over ZMQ.
+This is the repository's legacy transport path and is separate from the
+transport-free `teleop` skeletal pipeline. In the Nix/uv environment, install
+its optional dependency explicitly before using these scripts:
+
+```bash
+uv sync --extra legacy-zmq
+```
 
 ### Single-View (single camera)
 

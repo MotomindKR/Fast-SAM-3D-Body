@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from collections import deque
 from dataclasses import dataclass, replace
 import threading
@@ -13,7 +14,6 @@ import torch
 from .filtering import CausalSkeletonFilter
 from .gpu_coordination import CUDA_GRAPH_CAPTURE_LOCK
 from .metrics import PipelineMetrics
-from .publishers import SkeletonPublisher
 from .skeleton import MHRSkeletonAdapter
 from .tracking import PersonTargetTracker, TargetSelection
 from .types import SkeletonFrame, VideoFrame
@@ -123,7 +123,7 @@ def _timestamp_ns(value: int | float) -> int:
 
 
 class SkeletonTeleopPipeline:
-    """Bounded latest-frame capture/inference pipeline."""
+    """Transport-free, bounded latest-frame capture and skeleton inference."""
 
     def __init__(
         self,
@@ -131,7 +131,7 @@ class SkeletonTeleopPipeline:
         estimator,
         source: FrameSource,
         camera_intrinsics: np.ndarray | torch.Tensor,
-        publisher: SkeletonPublisher,
+        on_skeleton: Callable[[SkeletonFrame], None] | None = None,
         joint_set: str = "teleop",
         smoothing_time_constant_ms: float = 35.0,
         bbox_threshold: float = 0.5,
@@ -148,7 +148,9 @@ class SkeletonTeleopPipeline:
     ):
         self.estimator = estimator
         self.source = source
-        self.publisher = publisher
+        if on_skeleton is not None and not callable(on_skeleton):
+            raise TypeError("on_skeleton must be callable")
+        self.on_skeleton = on_skeleton
         self.camera_intrinsics = torch.as_tensor(camera_intrinsics, dtype=torch.float32)
         if self.camera_intrinsics.shape == (3, 3):
             self.camera_intrinsics = self.camera_intrinsics.unsqueeze(0)
@@ -604,13 +606,13 @@ class SkeletonTeleopPipeline:
                 for index, (video_frame, raw, target_selection) in enumerate(
                     zip(video_frames, outputs, target_selections)
                 ):
-                    publish_ns = time.perf_counter_ns()
+                    output_ns = time.perf_counter_ns()
                     skeleton = self.adapter.convert(
                         raw,
                         frame_id=video_frame.frame_id,
                         source_timestamp_ns=video_frame.source_timestamp_ns,
                         capture_monotonic_ns=video_frame.capture_monotonic_ns,
-                        publish_monotonic_ns=publish_ns,
+                        output_monotonic_ns=output_ns,
                         inference_ms=pose_ms,
                         detection_ms=detection_times_ms[index],
                         queue_ms=queue_times_ms[index],
@@ -620,7 +622,7 @@ class SkeletonTeleopPipeline:
                         if target_selection is not None:
                             assert self.target_tracker is not None
                             # A reset may happen while pose inference is in
-                            # flight. Never publish that stale target afterward.
+                            # flight. Never emit that stale target afterward.
                             if (
                                 self.target_tracker.active_track_id
                                 != target_selection.track_id
@@ -642,24 +644,24 @@ class SkeletonTeleopPipeline:
                                 self._last_filter_track_id = target_selection.track_id
                         skeleton = self.filter.update(skeleton)
                         skeleton = replace(
-                            skeleton, publish_monotonic_ns=time.perf_counter_ns()
+                            skeleton, output_monotonic_ns=time.perf_counter_ns()
                         )
-                        published = self.publisher.publish(skeleton)
-                    if not published:
-                        self.metrics.increment("publisher_dropped")
                     self.metrics.record(
                         pose_ms=pose_ms,
                         queue_ms=queue_times_ms[index],
                         latency_ms=skeleton.latency_ms,
-                        published=published,
                     )
                     with self._output_condition:
                         self._latest_output = skeleton
                         self._output_condition.notify_all()
+                    if self.on_skeleton is not None:
+                        self.on_skeleton(skeleton)
         except BaseException as error:
             self._exception = error
         finally:
             self._running.clear()
+            with self._output_condition:
+                self._output_condition.notify_all()
 
     def start(self) -> None:
         if self._running.is_set():
@@ -708,6 +710,27 @@ class SkeletonTeleopPipeline:
                 return output
             return None
 
+    def iter_outputs(self, timeout_s: float = 0.1) -> Iterator[SkeletonFrame]:
+        """Yield the newest skeletons until the running pipeline finishes.
+
+        A slow consumer skips intermediate frames instead of creating a queue.
+        Call start() before iterating.
+        """
+
+        if not self._started:
+            raise RuntimeError("Call start() before iter_outputs()")
+
+        after_frame_id = -1
+        while True:
+            output = self.wait_for_output(after_frame_id, timeout_s)
+            if output is not None:
+                after_frame_id = output.frame_id
+                yield output
+                continue
+            if not self._running.is_set():
+                self.raise_if_failed()
+                break
+
     def run(self) -> None:
         self.start()
         assert self._capture_thread is not None
@@ -730,6 +753,8 @@ class SkeletonTeleopPipeline:
             return
         self._closed = True
         self._running.clear()
+        with self._output_condition:
+            self._output_condition.notify_all()
         self._capture_slot.close()
         self._slot.close()
         try:
@@ -741,7 +766,6 @@ class SkeletonTeleopPipeline:
                 self._detection_thread.join(timeout=2.0)
             if self._inference_thread is not None:
                 self._inference_thread.join(timeout=2.0)
-            self.publisher.close()
 
     def close(self) -> None:
         self.stop()

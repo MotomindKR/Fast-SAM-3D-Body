@@ -354,7 +354,6 @@ dependencies = [
     { name = "pyrender" },
     { name = "pyrootutils" },
     { name = "pytorch-lightning" },
-    { name = "pyzmq" },
     { name = "rich" },
     { name = "roma" },
     { name = "scikit-image" },
@@ -376,6 +375,11 @@ dependencies = [
     { name = "webdataset" },
     { name = "xtcocotools" },
     { name = "yacs" },
+]
+
+[package.optional-dependencies]
+legacy-zmq = [
+    { name = "pyzmq" },
 ]
 
 [package.dev-dependencies]
@@ -419,7 +423,7 @@ requires-dist = [
     { name = "pyrender" },
     { name = "pyrootutils" },
     { name = "pytorch-lightning" },
-    { name = "pyzmq" },
+    { name = "pyzmq", marker = "extra == 'legacy-zmq'" },
     { name = "rich" },
     { name = "roma" },
     { name = "scikit-image" },
@@ -442,6 +446,7 @@ requires-dist = [
     { name = "xtcocotools" },
     { name = "yacs" },
 ]
+provides-extras = ["legacy-zmq"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -104,8 +104,8 @@ bash run_demo.sh
 
 For a headless, skeletal-only camera stream intended for robot retargeting, use
 [`run_skeleton_teleop.py`](run_skeleton_teleop.py). It uses a latest-frame
-pipeline and does not render a mesh or open a window. Setup, packet format,
-benchmarks, and receiver examples are in
+pipeline and does not render a mesh or open a window. Setup, output schema,
+benchmarks, and in-process actor examples are in
 [`docs/skeleton_teleop.md`](docs/skeleton_teleop.md).
 The wrapper defaults to strict single-person input and also offers an opt-in
 multi-person target lock (`--person-selection track`) that rejects ambiguous
@@ -137,7 +137,9 @@ speed/accuracy tradeoffs.
 
 ## Real-World Deployment
 
-For instructions on running the publisher, see [docs/realworld_deployment.md](docs/realworld_deployment.md).
+For instructions on running the optional legacy ZMQ publisher, see
+[docs/realworld_deployment.md](docs/realworld_deployment.md). Its dependencies
+are not installed by the default transport-free environment.
 
 We demonstrate a real-time, vision-only teleoperation system for the Unitree G1 humanoid robot using a single RGB camera, operating at ~65 ms end-to-end latency on an NVIDIA RTX 5090.
 

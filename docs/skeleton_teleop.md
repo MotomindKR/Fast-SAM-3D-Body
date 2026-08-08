@@ -1,9 +1,10 @@
 # Low-latency skeleton teleoperation
 
-This wrapper accepts a camera, video file, or network stream and publishes only
-the model's native skeletal state. It does not construct the final mesh, run the
-MHR-to-SMPL fitter, render, or open a window. The default is a 65-joint
-body-and-hands subset; `--joint-set all` publishes all 127 native MHR joints.
+This wrapper accepts a camera, video file, or network stream and produces the
+model's native skeletal state directly in-process. It does not construct the
+final mesh, run the MHR-to-SMPL fitter, render, open a window, or provide a
+network transport. The default is a 65-joint body-and-hands subset;
+`--joint-set all` returns all 127 native MHR joints.
 
 ## Start a camera
 
@@ -31,6 +32,11 @@ python run_skeleton_teleop.py \
   --intrinsics docs/camera_intrinsics.example.json
 ```
 
+The CLI is a headless runtime/metrics harness; it intentionally has no socket or
+serialized skeleton output. Robot applications should instantiate
+`SkeletonTeleopPipeline` and consume `SkeletonFrame` objects directly as shown
+in [Embed in a robot actor](#embed-in-a-robot-actor).
+
 The safe default rejects every frame that does not contain exactly one person.
 To keep controlling the same person when other people enter the camera view,
 enable detector-level target locking:
@@ -51,10 +57,11 @@ keypoints, and a small torso-color histogram. Only the selected one-person
 detection is passed to the existing pose model, so pose/TensorRT tensor shapes
 do not change.
 
-Ambiguous and occluded frames produce no packet. After the target has been
-unmatched for `--target-max-gap-ms` (750 ms by default), tracking enters a
-terminal `LOST` state and will not silently acquire another person. Explicitly
-reset and reacquire with `kill -USR1 PID`, or call `pipeline.reset_target()` for
+Ambiguous and occluded frames produce no `SkeletonFrame`. After the target
+has been unmatched for `--target-max-gap-ms` (750 ms by default), tracking
+enters a terminal `LOST` state and will not silently acquire another person.
+Explicitly reset and reacquire with `kill -USR1 PID`, or call
+`pipeline.reset_target()` for
 an in-process integration. A reset also clears the causal pose filter so states
 from two people cannot be blended. This is short-term visual association, not a
 biometric re-identification system; similar-looking people, long occlusions,
@@ -127,14 +134,13 @@ uses explicit, shape-keyed CUDA Graphs for the initial body/hand decoders and
 keypoint refinement, including temporal batches. Capture is absorbed by the
 four default warmup calls; unsupported or changed shapes use eager execution.
 
-The process reports capture rate, publication rate, detector and pose-stage
-time, dropped stale frames, and capture-to-publication latency every two
+The process reports capture rate, skeleton rate, detector and pose-stage time,
+dropped stale frames, and capture-to-output latency every two
 seconds. Metrics split work into `detection_ms`, bounded waiting `queue_ms`, and
 `pose_ms`; `inference_ms` remains a compatibility alias for `pose_ms`. Crossing
-300 ms p95 emits a warning but does not fail the process. To benchmark without
-opening a publisher socket, add `--no-output`. `--metrics-json PATH` writes the
-final configuration, metrics, source shape, and exact YOLO/backbone identities
-as strict JSON.
+300 ms p95 emits a warning but does not fail the process. `--metrics-json PATH`
+writes the final configuration, metrics, source shape, and exact YOLO/backbone
+identities as strict JSON.
 
 For repeatable matrices, use the benchmark driver. It launches a fresh process
 per configuration so CUDA Graph and model state cannot leak between runs:
@@ -163,45 +169,62 @@ camera/decoder to drop old frames as well; the wrapper can eliminate its own
 inference backlog but cannot remove buffering inside the camera, network, or
 decoder.
 
-## Receive the stream
+## Embed in a robot actor
 
-The publisher binds to `tcp://*:5557` with topic `skeleton` by default. In a
-second terminal, run:
+The `teleop` pipeline is an in-process library and does not import or expose a
+messaging transport. The recommended actor interface is the bounded pull
+iterator:
 
-```bash
-python receive_skeleton_teleop.py --address tcp://127.0.0.1:5557
+```python
+from teleop.pipeline import SkeletonTeleopPipeline
+
+pipeline = SkeletonTeleopPipeline(
+    estimator=estimator,
+    source=source,
+    camera_intrinsics=intrinsics,
+    person_selection="track",
+)
+
+pipeline.start()
+try:
+    for skeleton in pipeline.iter_outputs():
+        robot_actor.update(skeleton)
+finally:
+    pipeline.stop()
 ```
 
-For an in-process robot controller, use `CallbackPublisher` and consume each
-`SkeletonFrame` directly. For another process or computer, use the ZMQ stream.
-Each message has seven multipart frames:
+`iter_outputs()` always yields the newest available result. If the actor is
+slower than inference, intermediate skeletons are skipped instead of queued.
+For a control loop that owns its scheduling, call
+`wait_for_output(after_frame_id, timeout_s)` directly. An optional
+`on_skeleton` callback is also available, but it runs synchronously on the
+inference thread and therefore must return immediately; use the pull interface
+for blocking retargeting or control work.
 
-1. UTF-8 topic
-2. JSON metadata and versioned schema
-3. root translation, `float32[3]`
-4. joint positions, `float32[J,3]`
-5. local joint quaternions, `float32[J,4]`
-6. global joint quaternions, `float32[J,4]`
-7. per-joint confidence, `float32[J]`
+Each `SkeletonFrame` exposes these NumPy arrays directly:
 
-`teleop.publishers.decode_skeleton_message()` validates and decodes these
-parts. Positions are meters in OpenCV camera coordinates: +x right, +y down,
-+z forward. Quaternions use `xyzw` order. Global quaternions map each native
-MHR joint frame into the OpenCV camera frame; local quaternions are relative to
-the published parent. `joint_names`, `joint_parents`, the root index,
-source/capture/publication timestamps, tracking confidence, optional target
-`track_id`, association confidence, target age, and target state,
-detection/queue/pose timings, and latency are in the JSON metadata. Local
-rotations and the exact native parent hierarchy are the normal inputs for robot
-retargeting; subtract the root position if the controller needs root-relative
-positions. Track IDs are unique only within one pipeline process and change
-after every explicit target reset.
+| Field | Shape | Meaning |
+| --- | ---: | --- |
+| `root_translation` | `[3]` | Root position in metres |
+| `joint_positions` | `[J,3]` | Camera-space joint positions |
+| `local_joint_quaternions` | `[J,4]` | Rotation relative to the output parent |
+| `global_joint_quaternions` | `[J,4]` | Joint orientation in camera coordinates |
+| `joint_confidence` | `[J]` | Confidence for each joint |
+
+Positions use OpenCV camera coordinates: +x right, +y down, +z forward.
+Quaternions use `xyzw` order. The frame also includes joint names and parents,
+the root index, source/capture/output timestamps, tracking confidence, optional
+target `track_id`, association confidence, target age/state, stage timings, and
+latency. Local rotations and the exact native parent hierarchy are the normal
+inputs for robot retargeting; subtract the root position if the controller
+needs root-relative positions. Track IDs are unique only within one pipeline
+process and change after every explicit target reset.
 
 In the default `strict` mode, the wrapper deliberately rejects frames containing
 zero or multiple people. In `track` mode it still gives the pose model exactly
 one person, but can select the locked person from multiple detections. A robot
-consumer must implement a watchdog and enter a safe hold/stop state if no fresh
-packet arrives for its chosen deadline (250 ms is a reasonable starting point).
+actor must implement a watchdog and enter a safe hold/stop state if no fresh
+frame arrives for its chosen deadline (250 ms is a reasonable starting point).
 It should also reject low `tracking_confidence`, low
 `association_confidence`, or low confidence on joints required by the current
 motion. This vision wrapper does not replace robot-side joint-limit, collision,
@@ -224,6 +247,7 @@ matters when changing hand visibility introduces a decoder shape that warmup did
 not cover; steady-state graph replay and detector prefetch remain concurrent.
 Without this short capture guard, a real two-person replay could make TensorRT
 work invalidate CUDA Graph capture.
+
 The first occurrence of an unseen decoder shape still pays its one-time graph
 warmup/capture cost and can be a latency outlier; robot-side freshness checks
 remain required even after startup warmup.
@@ -231,31 +255,32 @@ remain required even after startup warmup.
 Target association itself is small relative to inference. On a 1280x720
 synthetic frame it measured 0.301 ms median / 0.356 ms p95 for one candidate and
 0.866 / 1.017 ms for four candidates. In a six-second repeated-frame TensorRT
-run with detector prefetch, strict mode and target locking published 19.18 and
+run with detector prefetch, strict mode and target locking produced 19.18 and
 19.30 FPS respectively; p95 latency was 97.65 and 97.98 ms. The difference is
 within normal run variance. A real-model two-person composite replay also
-confirmed that one selected detection reached pose on every published frame.
-At 384 pixels with batch 3 and detector prefetch, it published 87 of 89 captured
+confirmed that one selected detection reached pose on every output frame.
+At 384 pixels with batch 3 and detector prefetch, it produced 87 of 89 captured
 frames at 29.22 FPS with 163.01 ms p95 latency (the final two frames could not
 form a complete batch). These checks validate execution and overhead, not
 identity accuracy on a tracking benchmark.
 
 On an RTX 5090 with driver 595.84 (the host reports CUDA 13.2), PyTorch 2.7.1
 cu128, TensorRT 10.16, the repository example person, fixed supplied
-intrinsics, the in-process callback publisher, and the default four warmup
+intrinsics, the direct in-process output interface, and the default four warmup
 iterations, a controlled six-second, 179-frame/30-FPS run measured:
 
 | Metric | Result |
 | --- | ---: |
 | Capture rate | 29.56 FPS |
-| Published skeleton rate | 15.69 FPS |
+| Skeleton output rate | 15.69 FPS |
 | Estimator (inline detection + pose) p50 / p95 | 61.09 / 64.21 ms |
-| Capture-to-publish p50 / p95 / p99 | 74.80 / 95.85 / 99.73 ms |
-| Captured / published / overwritten | 179 / 95 / 84 frames |
+| Capture-to-output p50 / p95 / p99 | 74.80 / 95.85 / 99.73 ms |
+| Captured / inferred / overwritten | 179 / 95 / 84 frames |
 
-These are host capture-to-publish measurements, not camera exposure-to-robot
-actuation measurements. Camera exposure, USB/network buffering, transport,
-retargeting, and the robot control loop must be added to the total budget.
+These are host capture-to-output measurements, not camera exposure-to-robot
+actuation measurements. Camera exposure, USB/network buffering, actor
+scheduling, retargeting, and the robot control loop must be added to the total
+budget.
 
 The speedups used by the balanced path are additive and independently
 fallback-safe:
@@ -330,7 +355,7 @@ prevents this silent failure.
 
 In a paced 20-second, 599-frame replay, useful operating points were:
 
-| Configuration | Published rate | p95 latency | Overwritten |
+| Configuration | Skeleton rate | p95 latency | Overwritten |
 | --- | ---: | ---: | ---: |
 | 512, batch 4, inline | 23.10 FPS | 297.86 ms | 133 |
 | 448, batch 4, inline | 26.67 FPS | 272.56 ms | 61 |
@@ -358,7 +383,7 @@ On the same RTX 5090, a six-second, 179-frame, paced 30 FPS replay measured the
 complete path with inline detection. These historical rows predate the split
 stage fields, so `Estimator` includes both detection and pose:
 
-| Temporal batch | Published rate | Estimator p50 / p95 | Latency p50 / p95 | Result |
+| Temporal batch | Skeleton rate | Estimator p50 / p95 | Latency p50 / p95 | Result |
 | ---: | ---: | ---: | ---: | --- |
 | 1 | 15.69 FPS | 61.09 / 64.21 ms | 74.80 / 95.85 ms | Lowest latency; default |
 | 2 | 19.83 FPS | 96.46 / 98.11 ms | 131.67 / 148.69 ms | Strong latency/throughput middle point |
@@ -390,8 +415,8 @@ it is not deployed as a separate engine. The multi-profile engine is useful at
 larger batches: its exact batch-12 profile made the backbone about 4.3% faster
 than one flexible 3-to-12 profile, while storing all exact profiles in one
 roughly 1.6 GB engine. Choose the point on the measured throughput/latency curve
-that fits the robot controller, and leave headroom for transport, retargeting,
-and robot-side control.
+that fits the robot controller, and leave headroom for actor scheduling,
+retargeting, and robot-side control.
 
 ## Current performance profile
 

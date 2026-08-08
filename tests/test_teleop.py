@@ -13,11 +13,6 @@ from teleop.pipeline import (
     _LatestFrameSlot,
     _timestamp_ns,
 )
-from teleop.publishers import (
-    CallbackPublisher,
-    decode_skeleton_message,
-    encode_skeleton_message,
-)
 from teleop.skeleton import MHRSkeletonAdapter
 from teleop.tracking import PersonTargetTracker
 from teleop.types import VideoFrame
@@ -141,7 +136,7 @@ def test_adapter_selects_joints_and_builds_local_rotations():
         frame_id=7,
         source_timestamp_ns=10,
         capture_monotonic_ns=20,
-        publish_monotonic_ns=30,
+        output_monotonic_ns=30,
         inference_ms=4.0,
     )
 
@@ -172,7 +167,7 @@ def test_causal_filter_handles_quaternion_sign_and_timestamp():
         frame_id=0,
         source_timestamp_ns=0,
         capture_monotonic_ns=0,
-        publish_monotonic_ns=1,
+        output_monotonic_ns=1,
         inference_ms=1.0,
     )
     second = replace(
@@ -234,7 +229,7 @@ def test_metrics_keep_detector_queue_and_pose_stages_separate():
     assert stats["latency_p50_ms"] == 20.0
 
 
-def test_binary_protocol_round_trip():
+def test_skeleton_metadata_describes_direct_output():
     names = ("body_world", "root")
     adapter = MHRSkeletonAdapter(names, (-1, 0), joint_set="all")
     positions = np.arange(6, dtype=np.float32).reshape(2, 3)
@@ -248,21 +243,23 @@ def test_binary_protocol_round_trip():
         frame_id=3,
         source_timestamp_ns=10,
         capture_monotonic_ns=20,
-        publish_monotonic_ns=30,
+        output_monotonic_ns=30,
         inference_ms=4.0,
     )
-    parts = [bytes(part) for part in encode_skeleton_message("pose", frame)]
-    decoded = decode_skeleton_message(parts)
+    metadata = frame.metadata()
 
-    assert decoded["topic"] == "pose"
-    assert decoded["metadata"]["frame_id"] == 3
-    assert decoded["metadata"]["inference_ms"] == 4.0
-    assert decoded["metadata"]["pose_ms"] == 4.0
-    assert decoded["metadata"]["detection_ms"] is None
-    assert decoded["metadata"]["track_id"] is None
-    assert decoded["metadata"]["association_confidence"] is None
-    np.testing.assert_array_equal(decoded["joint_positions"], positions)
-    np.testing.assert_array_equal(decoded["joint_confidence"], [0.75, 0.75])
+    assert metadata["schema_version"] == 1
+    assert metadata["frame_id"] == 3
+    assert metadata["output_monotonic_ns"] == 30
+    assert metadata["inference_ms"] == 4.0
+    assert metadata["pose_ms"] == 4.0
+    assert metadata["detection_ms"] is None
+    assert metadata["track_id"] is None
+    assert metadata["association_confidence"] is None
+    assert metadata["joint_count"] == 2
+    assert "payloads" not in metadata
+    np.testing.assert_array_equal(frame.joint_positions, positions)
+    np.testing.assert_array_equal(frame.joint_confidence, [0.75, 0.75])
 
 
 class _FakeSource:
@@ -339,7 +336,7 @@ def test_pipeline_drains_latest_frame_and_closes_source():
         estimator=_FakeEstimator(),
         source=source,
         camera_intrinsics=np.eye(3, dtype=np.float32),
-        publisher=CallbackPublisher(received.append),
+        on_skeleton=received.append,
         joint_set="all",
         realtime_playback=False,
     )
@@ -351,8 +348,32 @@ def test_pipeline_drains_latest_frame_and_closes_source():
     assert received[-1].queue_ms is not None
     stats = pipeline.metrics.snapshot()
     assert stats["captured"] == 5
+    assert stats["inferred"] == len(received)
+    assert stats["skeleton_fps"] > 0.0
     assert stats["detection_p50_ms"] == pytest.approx(0.01)
     assert stats["pose_p50_ms"] == stats["inference_p50_ms"]
+
+
+def test_pipeline_outputs_can_be_consumed_without_a_callback():
+    source = _FakeSource(5)
+    pipeline = SkeletonTeleopPipeline(
+        estimator=_FakeEstimator(),
+        source=source,
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        joint_set="all",
+        realtime_playback=False,
+    )
+
+    pipeline.start()
+    try:
+        outputs = list(pipeline.iter_outputs(timeout_s=0.1))
+    finally:
+        pipeline.stop()
+
+    assert source.released
+    assert outputs
+    assert outputs[-1].frame_id == 4
+    assert pipeline.wait_for_output(after_frame_id=-1, timeout_s=0).frame_id == 4
 
 
 def test_pipeline_surfaces_inference_failure():
@@ -364,7 +385,6 @@ def test_pipeline_surfaces_inference_failure():
         estimator=FailingEstimator(),
         source=_FakeSource(1),
         camera_intrinsics=np.eye(3, dtype=np.float32),
-        publisher=CallbackPublisher(lambda _frame: None),
         joint_set="all",
         realtime_playback=False,
     )
@@ -379,7 +399,7 @@ def test_pipeline_processes_a_bounded_temporal_batch():
         estimator=_FakeBatchEstimator(),
         source=source,
         camera_intrinsics=np.eye(3, dtype=np.float32),
-        publisher=CallbackPublisher(received.append),
+        on_skeleton=received.append,
         joint_set="all",
         realtime_playback=False,
         temporal_batch_size=2,
@@ -403,7 +423,7 @@ def test_pipeline_prefetches_detections_without_losing_frame_order():
         estimator=estimator,
         source=source,
         camera_intrinsics=np.eye(3, dtype=np.float32),
-        publisher=CallbackPublisher(received.append),
+        on_skeleton=received.append,
         joint_set="all",
         realtime_playback=True,
         temporal_batch_size=2,
@@ -431,7 +451,6 @@ def test_detection_prefetch_requires_single_person_safety():
             estimator=_FakePrefetchEstimator(),
             source=_FakeSource(1),
             camera_intrinsics=np.eye(3, dtype=np.float32),
-            publisher=CallbackPublisher(lambda _frame: None),
             joint_set="all",
             strict_single_person=False,
             prefetch_detections=True,
@@ -450,7 +469,7 @@ def test_pipeline_tracks_one_consistent_target_in_multi_person_frames(
         estimator=estimator,
         source=source,
         camera_intrinsics=np.eye(3, dtype=np.float32),
-        publisher=CallbackPublisher(received.append),
+        on_skeleton=received.append,
         joint_set="all",
         realtime_playback=True,
         prefetch_detections=prefetch_detections,

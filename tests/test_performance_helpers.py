@@ -53,6 +53,9 @@ def test_target_tracking_cli_defaults_and_validation():
     defaults = parser.parse_args(["--intrinsics", "camera.json"])
     assert defaults.person_selection == "strict"
     assert defaults.target_init == "center"
+    assert not hasattr(defaults, "address")
+    assert not hasattr(defaults, "topic")
+    assert not hasattr(defaults, "no_output")
 
     tracking = parser.parse_args(
         [

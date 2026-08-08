@@ -192,7 +192,6 @@ def main() -> int:
                 str(args.warmup_iterations),
                 "--stats-interval",
                 "3600",
-                "--no-output",
                 "--metrics-json",
                 str(metrics_path),
             ]
@@ -248,7 +247,7 @@ def main() -> int:
             runs.append(run_report)
             metrics = run_report["metrics"]
             print(
-                f"OK   {configuration}: {metrics['publish_fps']:.2f} FPS, "
+                f"OK   {configuration}: {metrics['skeleton_fps']:.2f} FPS, "
                 f"p95={metrics['latency_p95_ms']:.2f} ms",
                 flush=True,
             )

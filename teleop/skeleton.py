@@ -150,7 +150,7 @@ def _joint_confidence(
 
 
 class MHRSkeletonAdapter:
-    """Convert estimator skeleton tensors into a named teleoperation packet."""
+    """Convert estimator tensors into a named teleoperation skeleton."""
 
     def __init__(
         self,
@@ -201,7 +201,7 @@ class MHRSkeletonAdapter:
         frame_id: int,
         source_timestamp_ns: int,
         capture_monotonic_ns: int,
-        publish_monotonic_ns: int,
+        output_monotonic_ns: int,
         inference_ms: float,
         detection_ms: float | None = None,
         queue_ms: float | None = None,
@@ -254,7 +254,7 @@ class MHRSkeletonAdapter:
             frame_id=frame_id,
             source_timestamp_ns=source_timestamp_ns,
             capture_monotonic_ns=capture_monotonic_ns,
-            publish_monotonic_ns=publish_monotonic_ns,
+            output_monotonic_ns=output_monotonic_ns,
             joint_names=self.joint_names,
             joint_parents=self.joint_parents.copy(),
             root_index=self.root_index,

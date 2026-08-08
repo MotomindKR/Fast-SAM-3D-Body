@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stream native MHR body/hand joints for low-latency robot teleoperation.
+"""Run native MHR skeleton inference for low-latency robot teleoperation.
 
 This process is headless: it does not open an OpenCV or rendering window.
 """
@@ -160,7 +160,7 @@ def json_compatible(value):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Publish a low-latency native MHR skeleton from a video stream"
+        description="Run a low-latency native MHR skeleton pipeline"
     )
     parser.add_argument(
         "--source",
@@ -249,13 +249,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bbox-threshold", type=float, default=0.5)
     parser.add_argument("--smoothing-ms", type=float, default=35.0)
     parser.add_argument("--warmup-iterations", type=int, default=4)
-    parser.add_argument("--address", default="tcp://*:5557")
-    parser.add_argument("--topic", default="skeleton")
-    parser.add_argument(
-        "--no-output",
-        action="store_true",
-        help="Run inference and metrics without opening a publisher socket",
-    )
     parser.add_argument(
         "--no-realtime-playback",
         action="store_true",
@@ -292,7 +285,6 @@ def main() -> int:
         sha256_file,
     )
     from teleop.pipeline import SkeletonTeleopPipeline
-    from teleop.publishers import CallbackPublisher, ZMQSkeletonPublisher
     from teleop.sources import OpenCVSource, load_camera_intrinsics
 
     intrinsics = load_camera_intrinsics(args.intrinsics)
@@ -301,8 +293,7 @@ def main() -> int:
         f"Loading profile={args.profile}, image={args.image_size}, "
         f"temporal_batch={args.temporal_batch_size}, source={args.source}, "
         f"detection={'prefetch' if args.nonblocking_detection else 'inline'}, "
-        f"person_selection={args.person_selection}, "
-        f"output={'disabled' if args.no_output else args.address}",
+        f"person_selection={args.person_selection}",
         flush=True,
     )
     estimator = build_default_estimator(
@@ -322,16 +313,10 @@ def main() -> int:
     )
     source_fps = source.fps
     source_frame_size = source.frame_size
-    publisher = (
-        CallbackPublisher(lambda frame: None)
-        if args.no_output
-        else ZMQSkeletonPublisher(args.address, args.topic)
-    )
     pipeline = SkeletonTeleopPipeline(
         estimator=estimator,
         source=source,
         camera_intrinsics=intrinsics,
-        publisher=publisher,
         joint_set=args.joint_set,
         smoothing_time_constant_ms=args.smoothing_ms,
         bbox_threshold=args.bbox_threshold,
@@ -392,14 +377,14 @@ def main() -> int:
             if now - last_log >= args.stats_interval:
                 stats = pipeline.metrics.snapshot()
                 print(
-                    "capture={capture_fps:.1f}fps publish={publish_fps:.1f}fps "
+                    "capture={capture_fps:.1f}fps skeleton={skeleton_fps:.1f}fps "
                     "detect/pose_p50={detect}/{pose}ms "
                     "latency_p50/p95={p50}/{p95}ms "
                     "overwritten={overwritten} no_person={no_person} "
                     "multi_person={multi_person} target_ambiguous={target_ambiguous} "
                     "target_lost={target_lost}".format(
                         capture_fps=stats["capture_fps"],
-                        publish_fps=stats["publish_fps"],
+                        skeleton_fps=stats["skeleton_fps"],
                         detect=format_number(stats["detection_p50_ms"]),
                         pose=format_number(stats["pose_p50_ms"]),
                         p50=format_number(stats["latency_p50_ms"]),
@@ -449,7 +434,7 @@ def main() -> int:
         )
         report = json_compatible(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "configuration": {
                     "source": args.source,
                     "profile": args.profile,

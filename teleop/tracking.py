@@ -351,7 +351,7 @@ class PersonTargetTracker:
         image_rgb: np.ndarray,
         timestamp_ns: int,
     ) -> TargetSelection:
-        """Select one person, or return a non-publishing tracking state."""
+        """Select one person, or return a non-emitting tracking state."""
 
         with self._lock:
             boxes, keypoints, scores = self._arrays(detection_result)

@@ -1,4 +1,4 @@
-"""Low-latency skeletal streaming for robot teleoperation."""
+"""Low-latency skeletal inference for robot teleoperation."""
 
 from .filtering import CausalSkeletonFilter
 from .pipeline import SkeletonTeleopPipeline

@@ -23,7 +23,6 @@ class PipelineMetrics:
             self.capture_overwritten = 0
             self.pose_overwritten = 0
             self.inferred = 0
-            self.published = 0
             self.no_person = 0
             self.multi_person = 0
             self.target_acquired = 0
@@ -31,7 +30,6 @@ class PipelineMetrics:
             self.target_occluded = 0
             self.target_ambiguous = 0
             self.target_lost = 0
-            self.publisher_dropped = 0
             self.detection_ms = deque(maxlen=self.history_size)
             self.queue_ms = deque(maxlen=self.history_size)
             self.pose_ms = deque(maxlen=self.history_size)
@@ -41,18 +39,9 @@ class PipelineMetrics:
         with self._lock:
             setattr(self, field, getattr(self, field) + amount)
 
-    def record(
-        self,
-        pose_ms: float,
-        queue_ms: float,
-        latency_ms: float,
-        *,
-        published: bool = True,
-    ) -> None:
+    def record(self, pose_ms: float, queue_ms: float, latency_ms: float) -> None:
         with self._lock:
             self.inferred += 1
-            if published:
-                self.published += 1
             self.queue_ms.append(float(queue_ms))
             self.pose_ms.append(float(pose_ms))
             self.latency_ms.append(float(latency_ms))
@@ -83,7 +72,6 @@ class PipelineMetrics:
                 "capture_overwritten": self.capture_overwritten,
                 "pose_overwritten": self.pose_overwritten,
                 "inferred": self.inferred,
-                "published": self.published,
                 "no_person": self.no_person,
                 "multi_person": self.multi_person,
                 "target_acquired": self.target_acquired,
@@ -91,9 +79,8 @@ class PipelineMetrics:
                 "target_occluded": self.target_occluded,
                 "target_ambiguous": self.target_ambiguous,
                 "target_lost": self.target_lost,
-                "publisher_dropped": self.publisher_dropped,
                 "capture_fps": self.captured / elapsed_s,
-                "publish_fps": self.published / elapsed_s,
+                "skeleton_fps": self.inferred / elapsed_s,
                 "detection_p50_ms": percentile(detection, 50),
                 "detection_p95_ms": percentile(detection, 95),
                 "queue_p50_ms": percentile(queue, 50),
