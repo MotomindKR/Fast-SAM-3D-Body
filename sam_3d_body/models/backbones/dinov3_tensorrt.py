@@ -55,6 +55,8 @@ class TRTDinov3Backbone(nn.Module):
         self._dedicated_stream_enabled = os.environ.get("TRT_DEDICATED_STREAM", "0") == "1"
         self._buffer_cache = {}
         self._execution_stream = None
+        self._active_profile_index = 0
+        self._profile_shapes = []
 
     def _init_engine(self):
         """Initialize TensorRT engine (lazy loading)."""
@@ -81,12 +83,50 @@ class TRTDinov3Backbone(nn.Module):
         # Get binding names
         self.input_name = "input"
         self.output_name = "output"
+        self._profile_shapes = [
+            tuple(
+                tuple(int(dimension) for dimension in shape)
+                for shape in self._engine.get_tensor_profile_shape(
+                    self.input_name, profile_index
+                )
+            )
+            for profile_index in range(self._engine.num_optimization_profiles)
+        ]
 
         if self._dedicated_stream_enabled:
             self._execution_stream = torch.cuda.Stream()
 
         self._initialized = True
         print(f"[TRTDinov3Backbone] Engine loaded successfully")
+
+    def _select_profile(self, input_shape: tuple[int, ...]) -> int:
+        """Choose the closest optimization profile that accepts ``input_shape``."""
+
+        candidates = []
+        for profile_index, (minimum, optimum, maximum) in enumerate(
+            self._profile_shapes
+        ):
+            if all(
+                lower <= actual <= upper
+                for actual, lower, upper in zip(input_shape, minimum, maximum)
+            ):
+                distance = sum(
+                    abs(actual - preferred)
+                    for actual, preferred in zip(input_shape, optimum)
+                )
+                candidates.append((distance, profile_index))
+        if not candidates:
+            descriptions = ", ".join(
+                f"{index}: min={minimum}, opt={optimum}, max={maximum}"
+                for index, (minimum, optimum, maximum) in enumerate(
+                    self._profile_shapes
+                )
+            )
+            raise RuntimeError(
+                f"No TensorRT optimization profile accepts input {input_shape}; "
+                f"available profiles: {descriptions}"
+            )
+        return min(candidates)[1]
 
     def forward(self, x, extra_embed=None):
         """
@@ -106,16 +146,27 @@ class TRTDinov3Backbone(nn.Module):
         if not self._initialized:
             self._init_engine()
 
-        # Set input shape for dynamic batch
-        self._context.set_input_shape(self.input_name, tuple(x.shape))
-        output_shape = tuple(self._context.get_tensor_shape(self.output_name))
-        if any(dimension < 0 for dimension in output_shape):
-            raise RuntimeError(f"TensorRT returned unresolved output shape: {output_shape}")
-
         current_stream = torch.cuda.current_stream(x.device)
         execution_stream = self._execution_stream or current_stream
         if self._execution_stream is not None:
             execution_stream.wait_stream(current_stream)
+
+        input_shape = tuple(x.shape)
+        profile_index = self._select_profile(input_shape)
+        if profile_index != self._active_profile_index:
+            succeeded = self._context.set_optimization_profile_async(
+                profile_index, execution_stream.cuda_stream
+            )
+            if not succeeded:
+                raise RuntimeError(
+                    f"TensorRT could not activate optimization profile {profile_index}"
+                )
+            self._active_profile_index = profile_index
+
+        self._context.set_input_shape(self.input_name, input_shape)
+        output_shape = tuple(self._context.get_tensor_shape(self.output_name))
+        if any(dimension < 0 for dimension in output_shape):
+            raise RuntimeError(f"TensorRT returned unresolved output shape: {output_shape}")
 
         with torch.cuda.stream(execution_stream):
             if self._persistent_buffers:

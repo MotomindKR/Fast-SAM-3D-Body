@@ -58,18 +58,39 @@ def prepare_batch_gpu(
         image_tensor = torch.from_numpy(np.ascontiguousarray(image)).to(device)
     else:
         image_tensor = image.to(device)
-    if image_tensor.ndim != 3:
-        raise ValueError(f"Expected HWC or CHW image, got {image_tensor.shape}")
-    if image_tensor.shape[-1] == 3:
-        image_tensor = image_tensor.permute(2, 0, 1)
-    if image_tensor.shape[0] != 3:
-        raise ValueError(f"Expected three image channels, got {image_tensor.shape}")
+    if image_tensor.ndim == 3:
+        if image_tensor.shape[-1] == 3:
+            image_tensor = image_tensor.permute(2, 0, 1)
+        if image_tensor.shape[0] != 3:
+            raise ValueError(f"Expected three image channels, got {image_tensor.shape}")
+        full_image = image_tensor
+        image_batch = image_tensor.unsqueeze(0)
+    elif image_tensor.ndim == 4:
+        if image_tensor.shape[-1] == 3:
+            image_tensor = image_tensor.permute(0, 3, 1, 2)
+        if image_tensor.shape[1] != 3:
+            raise ValueError(f"Expected three image channels, got {image_tensor.shape}")
+        full_image = image_tensor
+        image_batch = image_tensor
+    else:
+        raise ValueError(
+            f"Expected HWC, CHW, NHWC, or NCHW image input, got {image_tensor.shape}"
+        )
 
-    _, image_h, image_w = image_tensor.shape
+    _, _, image_h, image_w = image_batch.shape
     boxes = torch.as_tensor(boxes_xyxy, dtype=torch.float32, device=device)
     if boxes.ndim != 2 or boxes.shape[1] != 4:
         raise ValueError(f"Expected boxes shaped (N,4), got {boxes.shape}")
     count = boxes.shape[0]
+    if image_batch.shape[0] == 1:
+        sampling_images = image_batch.expand(count, -1, -1, -1)
+    elif image_batch.shape[0] == count:
+        sampling_images = image_batch
+    else:
+        raise ValueError(
+            f"Expected one image or one image per box; got {image_batch.shape[0]} "
+            f"images and {count} boxes"
+        )
 
     x1, y1, x2, y2 = boxes.unbind(dim=1)
     center_x = (x1 + x2) * 0.5
@@ -98,9 +119,9 @@ def prepare_batch_gpu(
     norm_y = 2.0 * (source_y + 0.5) / image_h - 1.0
     grid = torch.stack((norm_x, norm_y), dim=-1)
 
-    image_batch = image_tensor.unsqueeze(0).expand(count, -1, -1, -1).float()
+    image_batch_float = sampling_images.float()
     crops = F.grid_sample(
-        image_batch,
+        image_batch_float,
         grid,
         mode="bilinear",
         padding_mode="zeros",
@@ -123,7 +144,7 @@ def prepare_batch_gpu(
         [image_w, image_h], dtype=torch.float32, device=device
     ).expand(count, -1)
     return {
-        "_full_image_gpu": image_tensor,
+        "_full_image_gpu": full_image,
         "img": crops.unsqueeze(0),
         "img_size": image_size.unsqueeze(0),
         "ori_img_size": original_size.unsqueeze(0),

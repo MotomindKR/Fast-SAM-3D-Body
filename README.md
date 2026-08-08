@@ -121,6 +121,10 @@ python convert_backbone_tensorrt.py --all
 
 # Optional lower-latency 448x448 backbone (keeps the 512 engine intact)
 python convert_backbone_tensorrt.py --all --image-size 448
+
+# Optional temporal batching: one engine with exact 1/2/3/4-frame profiles
+python convert_backbone_tensorrt.py --convert_trt \
+  --fixed-batch-profiles 3,6,9,12
 ```
 
 All generated engines are stored under `./checkpoints/`.
@@ -148,6 +152,16 @@ We demonstrate a real-time, vision-only teleoperation system for the Unitree G1 
 </p>
 
 > **Single-View vs Multi-View.** Multi-view fusion resolves depth ambiguities inherent in single-view reconstruction, producing more accurate SMPL body estimates.
+
+## AI Assistance Disclaimer
+
+Parts of this repository, including code, documentation, tests, and performance
+optimizations, may have been created or modified with generative AI assistance.
+AI-assisted output can be incomplete or incorrect even when automated tests
+pass. Independently review and validate all behavior before use, especially for
+robot hardware, safety-critical systems, or deployments that could affect
+people or property. AI assistance does not change the applicable licenses or
+transfer responsibility for the use of this software.
 
 ## Citation
 

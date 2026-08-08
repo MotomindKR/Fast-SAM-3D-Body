@@ -94,6 +94,29 @@ class SAM3DBodyEstimator:
             .astype(np.int32, copy=False)
         )
 
+    def detect_one_image(
+        self,
+        image_rgb: np.ndarray,
+        *,
+        det_cat_id: int = 0,
+        bbox_thr: float = 0.5,
+        nms_thr: float = 0.3,
+    ):
+        """Run the configured detector on one RGB frame without model inference."""
+
+        if self.detector is None:
+            raise ValueError("A detector is required for precomputed detection")
+        if not isinstance(image_rgb, np.ndarray) or image_rgb.ndim != 3:
+            raise ValueError(f"Expected one HWC RGB image, got {type(image_rgb)}")
+        image_bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
+        return self.detector.run_human_detection(
+            image_bgr,
+            det_cat_id=det_cat_id,
+            bbox_thr=bbox_thr,
+            nms_thr=nms_thr,
+            default_to_full_image=False,
+        )
+
     def _warmup_cuda_graph(self):
         """Warmup and capture CUDA Graph (called before inference)."""
         import os
@@ -230,9 +253,14 @@ class SAM3DBodyEstimator:
         hand_box_source: str = "body_decoder",  # "body_decoder" or "yolo_pose"
         output_type: str = "full",
         require_single_person: bool = False,
+        detection_results=None,
     ):
         """
         Perform model prediction in top-down format: assuming input is a full image.
+
+        A four-dimensional RGB array is accepted for the internal temporal-batch
+        path. It requires one YOLO-Pose detection per frame, explicit camera
+        intrinsics, and ``require_single_person=True``.
 
         Args:
             img: Input image (path or numpy array)
@@ -268,20 +296,89 @@ class SAM3DBodyEstimator:
         self.prev_prompt = []
 
         t0 = time.time()
-        if type(img) == str:
+        is_image_batch = isinstance(img, np.ndarray) and img.ndim == 4
+        if is_image_batch:
+            if img.shape[-1] != 3:
+                raise ValueError(f"Expected batched RGB images shaped NHWC, got {img.shape}")
+            if not require_single_person:
+                raise ValueError("Temporal image batches require single-person safety")
+            if cam_int is None:
+                raise ValueError("Temporal image batches require camera intrinsics")
+            if self.detector is None:
+                raise ValueError("Temporal image batches require a YOLO-Pose detector")
+            height, width = img.shape[1:3]
+            image_format = "rgb"
+        elif type(img) == str:
             img = load_image(img, backend="cv2", image_format="bgr")
             image_format = "bgr"
         else:
             print("####### Please make sure the input image is in RGB format")
             image_format = "rgb"
-        height, width = img.shape[:2]
+        if not is_image_batch:
+            height, width = img.shape[:2]
         print(f"        [process_one_image] load_image: {time.time() - t0:.4f}s")
 
         t0 = time.time()
         yolo_pose_keypoints = None  # Will be set if using yolo_pose detector
         yolo_pose_body_boxes = None
         yolo_pose_scores = None
-        if bboxes is not None:
+        if is_image_batch:
+            if bboxes is not None or masks is not None:
+                raise ValueError(
+                    "Temporal image batches do not support external boxes or masks"
+                )
+            if detection_results is not None:
+                detection_results = list(detection_results)
+                if len(detection_results) != len(img):
+                    raise ValueError(
+                        f"Expected {len(img)} detection results, got "
+                        f"{len(detection_results)}"
+                    )
+            else:
+                detection_results = []
+                for frame_rgb in img:
+                    detection_results.append(
+                        self.detect_one_image(
+                            frame_rgb,
+                            det_cat_id=det_cat_id,
+                            bbox_thr=bbox_thr,
+                            nms_thr=nms_thr,
+                        )
+                    )
+            frame_detection_counts = []
+            for detection in detection_results:
+                if not isinstance(detection, dict):
+                    raise ValueError(
+                        "Temporal image batches require YOLO-Pose boxes and keypoints"
+                    )
+                if detection.get("keypoints") is None:
+                    raise ValueError(
+                        "Temporal image batches require YOLO-Pose keypoints"
+                    )
+                frame_detection_counts.append(len(detection["boxes"]))
+
+            self.last_frame_detection_counts = tuple(frame_detection_counts)
+            self.last_detection_count = sum(frame_detection_counts)
+            if any(count != 1 for count in frame_detection_counts):
+                return []
+
+            boxes = np.concatenate(
+                [np.asarray(result["boxes"]) for result in detection_results], axis=0
+            )
+            yolo_pose_keypoints = np.concatenate(
+                [np.asarray(result["keypoints"]) for result in detection_results],
+                axis=0,
+            )
+            yolo_pose_scores = np.concatenate(
+                [
+                    np.asarray(result.get("scores", np.ones(1, dtype=np.float32)))
+                    for result in detection_results
+                ],
+                axis=0,
+            )
+            yolo_pose_body_boxes = boxes.copy()
+            self.is_crop = True
+        elif bboxes is not None:
             boxes = bboxes.reshape(-1, 4)
             self.is_crop = True
         elif self.detector is not None:
@@ -319,7 +416,9 @@ class SAM3DBodyEstimator:
         print(f"        [process_one_image] human_detection: {time.time() - t0:.4f}s")
 
         self.last_detection_count = len(boxes)
-        if require_single_person and self.last_detection_count != 1:
+        if not is_image_batch:
+            self.last_frame_detection_counts = (self.last_detection_count,)
+        if require_single_person and not is_image_batch and self.last_detection_count != 1:
             return []
 
         # If there are no detected humans, don't run prediction
@@ -402,8 +501,9 @@ class SAM3DBodyEstimator:
 
         t0 = time.time()
         _timing_sync()
+        inference_image = img[0] if is_image_batch else img
         outputs = self.model.run_inference(
-            img,
+            inference_image,
             batch,
             inference_type=inference_type,
             transform_hand=self.transform_hand,
@@ -529,3 +629,16 @@ class SAM3DBodyEstimator:
         print(f"        [process_one_image] postprocess_output: {time.time() - t0:.4f}s")
         print(f"      [process_one_image] TOTAL: {time.time() - process_total_start:.4f}s")
         return all_out
+
+    def process_image_batch(self, images, detection_results=None, **kwargs):
+        """Process adjacent RGB frames as one skeletal inference batch."""
+
+        if isinstance(images, np.ndarray):
+            image_batch = images
+        else:
+            image_batch = np.stack(images, axis=0)
+        kwargs["output_type"] = "skeleton"
+        kwargs["require_single_person"] = True
+        return self.process_one_image(
+            image_batch, detection_results=detection_results, **kwargs
+        )

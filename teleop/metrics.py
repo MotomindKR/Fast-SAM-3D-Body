@@ -25,6 +25,7 @@ class PipelineMetrics:
             self.no_person = 0
             self.multi_person = 0
             self.publisher_dropped = 0
+            self.detection_ms = deque(maxlen=self.history_size)
             self.inference_ms = deque(maxlen=self.history_size)
             self.latency_ms = deque(maxlen=self.history_size)
 
@@ -42,11 +43,16 @@ class PipelineMetrics:
             self.inference_ms.append(float(inference_ms))
             self.latency_ms.append(float(latency_ms))
 
+    def record_detection(self, detection_ms: float) -> None:
+        with self._lock:
+            self.detection_ms.append(float(detection_ms))
+
     def snapshot(self) -> dict[str, float | int]:
         with self._lock:
             elapsed_s = max(
                 (time.perf_counter_ns() - self.started_monotonic_ns) / 1e9, 1e-9
             )
+            detection = np.asarray(self.detection_ms, dtype=np.float64)
             inference = np.asarray(self.inference_ms, dtype=np.float64)
             latency = np.asarray(self.latency_ms, dtype=np.float64)
 
@@ -66,6 +72,8 @@ class PipelineMetrics:
                 "publisher_dropped": self.publisher_dropped,
                 "capture_fps": self.captured / elapsed_s,
                 "publish_fps": self.published / elapsed_s,
+                "detection_p50_ms": percentile(detection, 50),
+                "detection_p95_ms": percentile(detection, 95),
                 "inference_p50_ms": percentile(inference, 50),
                 "inference_p95_ms": percentile(inference, 95),
                 "latency_p50_ms": percentile(latency, 50),

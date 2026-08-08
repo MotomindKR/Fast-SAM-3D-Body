@@ -56,6 +56,9 @@ TRT_OUTPUT_DIR = os.path.join(CHECKPOINT_DIR, "backbone_trt")
 ONNX_PATH = os.path.join(TRT_OUTPUT_DIR, "backbone_dinov3.onnx")
 TRT_PATH_BF16 = os.path.join(TRT_OUTPUT_DIR, "backbone_dinov3_bf16.engine")
 TRT_PATH_FP16 = os.path.join(TRT_OUTPUT_DIR, "backbone_dinov3_fp16.engine")
+TRT_PATH_BATCHED = os.path.join(
+    TRT_OUTPUT_DIR, "backbone_dinov3_batched_fp16.engine"
+)
 TRT_PATH = TRT_PATH_FP16  # Default to FP16 for better TensorRT optimization
 
 # Model config
@@ -67,7 +70,8 @@ OUTPUT_SIZE = (32, 32)  # 512 / 16 = 32
 
 def configure_image_size(image_size):
     """Select fixed spatial dimensions and non-destructive artifact names."""
-    global IMAGE_SIZE, OUTPUT_SIZE, ONNX_PATH, TRT_PATH_BF16, TRT_PATH_FP16, TRT_PATH
+    global IMAGE_SIZE, OUTPUT_SIZE, ONNX_PATH, TRT_PATH_BF16, TRT_PATH_FP16
+    global TRT_PATH_BATCHED, TRT_PATH
 
     if image_size <= 0 or image_size % PATCH_SIZE:
         raise ValueError(f"image size must be a positive multiple of {PATCH_SIZE}")
@@ -78,6 +82,9 @@ def configure_image_size(image_size):
     ONNX_PATH = os.path.join(TRT_OUTPUT_DIR, f"backbone_dinov3{suffix}.onnx")
     TRT_PATH_BF16 = os.path.join(TRT_OUTPUT_DIR, f"backbone_dinov3{suffix}_bf16.engine")
     TRT_PATH_FP16 = os.path.join(TRT_OUTPUT_DIR, f"backbone_dinov3{suffix}_fp16.engine")
+    TRT_PATH_BATCHED = os.path.join(
+        TRT_OUTPUT_DIR, f"backbone_dinov3{suffix}_batched_fp16.engine"
+    )
     TRT_PATH = TRT_PATH_FP16
     os.environ["IMG_SIZE"] = str(image_size)
 
@@ -186,7 +193,7 @@ def step1_export_onnx(backbone, batch_sizes=[1, 2, 4]):
     return True
 
 
-def step2_convert_tensorrt(batch_sizes=[1, 2, 4]):
+def step2_convert_tensorrt(batch_sizes=[1, 2, 4], fixed_batch_profiles=None):
     """Convert ONNX to TensorRT with FP16."""
     print("\n" + "=" * 60)
     print("Step 2: Convert to TensorRT (FP16)")
@@ -243,25 +250,36 @@ def step2_convert_tensorrt(batch_sizes=[1, 2, 4]):
         out.dtype = trt.float16
     print("  Using FP16 precision (compute + I/O)")
 
-    # Optimization profile for dynamic batch size
-    profile = builder.create_optimization_profile()
-
-    # Set min/opt/max shapes for batch dimension
-    min_batch = min(batch_sizes)
-    opt_batch = (
-        batch_sizes[len(batch_sizes) // 2] if len(batch_sizes) > 1 else batch_sizes[0]
-    )
-    max_batch = max(batch_sizes)
-
-    profile.set_shape(
-        "input",
-        (min_batch, 3, IMAGE_SIZE[0], IMAGE_SIZE[1]),  # min
-        (opt_batch, 3, IMAGE_SIZE[0], IMAGE_SIZE[1]),  # opt
-        (max_batch, 3, IMAGE_SIZE[0], IMAGE_SIZE[1]),  # max
-    )
-    config.add_optimization_profile(profile)
-
-    print(f"  Batch size range: [{min_batch}, {opt_batch}, {max_batch}]")
+    if fixed_batch_profiles:
+        # TensorRT chooses tactics independently for each exact crop-batch
+        # shape while sharing model weights in one engine. For temporal frame
+        # batches 1/2/3/4 the merged body+hands crop batches are 3/6/9/12.
+        for batch_size in fixed_batch_profiles:
+            profile = builder.create_optimization_profile()
+            shape = (batch_size, 3, IMAGE_SIZE[0], IMAGE_SIZE[1])
+            profile.set_shape("input", shape, shape, shape)
+            config.add_optimization_profile(profile)
+        output_path = TRT_PATH_BATCHED
+        print(f"  Fixed batch profiles: {fixed_batch_profiles}")
+    else:
+        # One flexible optimization profile for the regular engine.
+        profile = builder.create_optimization_profile()
+        min_batch = min(batch_sizes)
+        opt_batch = (
+            batch_sizes[len(batch_sizes) // 2]
+            if len(batch_sizes) > 1
+            else batch_sizes[0]
+        )
+        max_batch = max(batch_sizes)
+        profile.set_shape(
+            "input",
+            (min_batch, 3, IMAGE_SIZE[0], IMAGE_SIZE[1]),
+            (opt_batch, 3, IMAGE_SIZE[0], IMAGE_SIZE[1]),
+            (max_batch, 3, IMAGE_SIZE[0], IMAGE_SIZE[1]),
+        )
+        config.add_optimization_profile(profile)
+        output_path = TRT_PATH
+        print(f"  Batch size range: [{min_batch}, {opt_batch}, {max_batch}]")
 
     # Build engine
     print("  Building TensorRT engine (this may take several minutes)...")
@@ -271,11 +289,11 @@ def step2_convert_tensorrt(batch_sizes=[1, 2, 4]):
         print("  [ERROR] Engine build failed")
         return False
 
-    with open(TRT_PATH, "wb") as f:
+    with open(output_path, "wb") as f:
         f.write(engine)
 
-    print(f"  [SUCCESS] Saved to: {TRT_PATH}")
-    print(f"  File size: {os.path.getsize(TRT_PATH) / 1024 / 1024:.1f} MB")
+    print(f"  [SUCCESS] Saved to: {output_path}")
+    print(f"  File size: {os.path.getsize(output_path) / 1024 / 1024:.1f} MB")
     return True
 
 
@@ -408,6 +426,15 @@ def main():
         "--batch_sizes", type=str, default="1,2,4", help="Batch sizes for optimization"
     )
     parser.add_argument(
+        "--fixed-batch-profiles",
+        "--fixed_batch_profiles",
+        type=str,
+        help=(
+            "Build one non-destructive engine with exact TensorRT profiles, "
+            "for example 3,6,9,12 for temporal frame batches 1,2,3,4"
+        ),
+    )
+    parser.add_argument(
         "--image-size",
         type=int,
         default=512,
@@ -418,6 +445,13 @@ def main():
     configure_image_size(args.image_size)
 
     batch_sizes = [int(x) for x in args.batch_sizes.split(",")]
+    fixed_batch_profiles = (
+        [int(x) for x in args.fixed_batch_profiles.split(",")]
+        if args.fixed_batch_profiles
+        else None
+    )
+    if fixed_batch_profiles and any(value <= 0 for value in fixed_batch_profiles):
+        parser.error("--fixed-batch-profiles values must be positive")
 
     if args.all:
         args.export_onnx = True
@@ -438,7 +472,7 @@ def main():
         step1_export_onnx(backbone, batch_sizes)
 
     if args.convert_trt:
-        step2_convert_tensorrt(batch_sizes)
+        step2_convert_tensorrt(batch_sizes, fixed_batch_profiles)
 
     if args.benchmark:
         step3_benchmark(backbone)

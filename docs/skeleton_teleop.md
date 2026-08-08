@@ -49,17 +49,42 @@ to PyTorch. Build the optional 448 engine without replacing the 512 engine:
 python convert_backbone_tensorrt.py --all --image-size 448
 ```
 
+For higher throughput while generally targeting sub-300 ms wrapper latency,
+build one engine with exact crop-batch profiles for 1, 2, 3, and 4 adjacent
+frames:
+
+```bash
+python convert_backbone_tensorrt.py --convert_trt \
+  --image-size 512 \
+  --fixed-batch-profiles 3,6,9,12
+
+python run_skeleton_teleop.py \
+  --source 0 \
+  --intrinsics docs/camera_intrinsics.example.json \
+  --temporal-batch-size 3 \
+  --nonblocking-detection
+```
+
+The generated `backbone_dinov3_batched_fp16.engine` shares weights across its
+four TensorRT profiles; the runtime selects the exact profile automatically.
+Batch 1 remains the low-latency default. Batches 2 and 3 can use detector
+prefetch for additional completed-output throughput. Batch 4 is the fastest
+tested inline setting, but detector prefetch hurts it because the GPU is already
+saturated. The 300 ms value used below is a preferred operating target, not a
+hard runtime limit.
+
 Decoder `torch.compile` remains disabled: on this RTX 5090 test system it added
 about 40 seconds of startup/first-shape compilation and then measured 118 ms
 per frame versus about 89 ms without it. The fixed single-person path instead
-uses explicit CUDA Graphs for the initial body/hand decoders and keypoint
-refinement. Capture takes about 0.56 seconds once and is absorbed by the four
-default warmup frames; unsupported or changed shapes use eager execution.
+uses explicit, shape-keyed CUDA Graphs for the initial body/hand decoders and
+keypoint refinement, including temporal batches. Capture is absorbed by the
+four default warmup calls; unsupported or changed shapes use eager execution.
 
-The process reports capture rate, publication rate, inference time, dropped
-stale frames, and capture-to-publication latency every two seconds. It exits
-with status 2 when a completed run has p95 latency above 300 ms. To benchmark
-without opening a publisher socket, add `--no-output`.
+The process reports capture rate, publication rate, inference or pose-stage
+time, dropped stale frames, and capture-to-publication latency every two
+seconds. With detector prefetch, the final JSON also reports detector-stage
+p50/p95. Crossing 300 ms p95 emits a warning but does not fail the process. To
+benchmark without opening a publisher socket, add `--no-output`.
 
 For a file or RTSP URL, pass it as `--source`. File playback is paced using the
 recorded frame rate by default; `--no-realtime-playback` processes it as fast as
@@ -111,25 +136,28 @@ velocity, or emergency-stop checks.
 
 ## Latency design and measured result
 
-Capture and inference run on separate threads around a capacity-one slot. When
-inference is busy, a new frame overwrites the waiting frame. This bounds queue
-delay: publication FPS can be lower than camera FPS without making the robot
-act on an increasingly old pose. Filtering is a causal, timestamp-aware
-exponential filter and adds no frame queue; set `--smoothing-ms 0` to disable
-it.
+Capture and inference run on separate threads. The default uses a capacity-one
+slot: when inference is busy, a new frame overwrites the waiting frame. An
+opt-in temporal batch uses a bounded newest-frame deque of exactly the requested
+size and also overwrites stale frames. `--nonblocking-detection` adds one
+bounded detector worker: it prepares YOLO results for upcoming frames while the
+single pose worker processes the preceding frame or batch. It never launches
+two concurrent pose-model calls. Every stage remains bounded, so none of these
+modes creates an accumulating backlog. Filtering is causal and timestamp-aware
+and adds no frame queue; set `--smoothing-ms 0` to disable it.
 
 On an RTX 5090 with driver 595.84 (the host reports CUDA 13.2), PyTorch 2.7.1
 cu128, TensorRT 10.16, the repository example person, fixed supplied
 intrinsics, the in-process callback publisher, and the default four warmup
-iterations, a controlled 90-frame/30-FPS run measured:
+iterations, a controlled six-second, 179-frame/30-FPS run measured:
 
 | Metric | Result |
 | --- | ---: |
-| Capture rate | 29.12 FPS |
-| Published skeleton rate | 15.90 FPS |
-| Inference p50 / p95 | 60.46 / 63.82 ms |
-| Capture-to-publish p50 / p95 / p99 | 81.09 / 94.01 / 104.50 ms |
-| Captured / published / overwritten | 90 / 49 / 41 frames |
+| Capture rate | 29.56 FPS |
+| Published skeleton rate | 15.69 FPS |
+| Inference p50 / p95 | 61.09 / 64.21 ms |
+| Capture-to-publish p50 / p95 / p99 | 74.80 / 95.85 / 99.73 ms |
+| Captured / published / overwritten | 179 / 95 / 84 frames |
 
 These are host capture-to-publish measurements, not camera exposure-to-robot
 actuation measurements. Camera exposure, USB/network buffering, transport,
@@ -165,6 +193,11 @@ path from 88.56 ms mean to 61.19 ms mean. Alternating an image and its mirrored
 version confirmed that replay updates its inputs; graph/eager results differed
 by at most `8.4e-7` m and `2.1e-6` per rotation-matrix element.
 
+Extending those graphs to fixed temporal-batch shapes reduced an integrated
+batch-3 call from 141.80 to 126.76 ms mean and increased frame-equivalent
+throughput from 21.16 to 23.67 FPS (+11.9%). Graph/eager batch-3 results differed
+by 0.00073 mm mean joint position and 0.0073 degrees mean joint rotation.
+
 ## 448-pixel speed/accuracy tradeoff
 
 The dedicated 448 TensorRT engine is a real 448x448 engine with a 28x28 feature
@@ -190,23 +223,50 @@ averaged 98.56 ms, FP16 103.26 ms, and BF16 104.00 ms. FP16 introduced 1.00 mm
 mean position drift, while BF16 introduced 10.16 mm. The default therefore
 keeps decoder math in FP32 and obtains its speedup from CUDA Graph replay.
 
-## Why temporal batches are not the live default
+## Temporal batching tradeoff
 
 The model already batches the body and both hand crops from one frame. Batching
 several *time-adjacent frames* is a different optimization: it raises aggregate
-throughput but waits for the batch to fill and delays the oldest frame. A
-controlled temporal-batch benchmark made that tradeoff explicit:
+throughput but waits for the batch to fill and delays the oldest frame. The
+batched estimator runs YOLO once per input frame, then batches the separate RGB
+images through GPU crop preparation, the DINOv3 backbone, body/hand decoders,
+refinement, and skeletal output. Every frame must contain exactly one detected
+person; otherwise that batch is rejected for identity safety.
 
-| Temporal batch | Batch compute | Throughput | Capture-to-result at 30 FPS |
+On the same RTX 5090, a six-second, 179-frame, paced 30 FPS replay measured the
+complete capture/queue/inference/output path with inline detection:
+
+| Temporal batch | Published rate | Inference p50 / p95 | Latency p50 / p95 | Result |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 15.69 FPS | 61.09 / 64.21 ms | 74.80 / 95.85 ms | Lowest latency; default |
+| 2 | 19.83 FPS | 96.46 / 98.11 ms | 131.67 / 148.69 ms | Strong latency/throughput middle point |
+| 3 | 21.24 FPS | 132.26 / 137.33 ms | 188.21 / 232.06 ms | Higher throughput |
+| 4 | 22.77 FPS | 164.38 / 168.27 ms | 235.34 / 295.33 ms | Highest tested inline throughput |
+
+Detector prefetch changes the scheduling tradeoff. It improves completed
+throughput for batches 1-3 but adds queueing/contended-GPU latency. At batch 4,
+where the GPU is already saturated, it is counterproductive:
+
+| Batch | Inline FPS / p95 latency | Prefetch FPS / p95 latency | FPS change |
 | ---: | ---: | ---: | ---: |
-| 1 | about 156 ms | 6.4 FPS | about 156 ms |
-| 2 | about 244 ms | 8.2 FPS | about 277 ms for the oldest frame |
-| 4 | about 397 ms | 10.1 FPS | about 447 ms for the oldest frame |
+| 1 | 15.69 / 95.85 ms | 16.19 / 120.99 ms | +3.2% |
+| 2 | 19.83 / 148.69 ms | 21.11 / 189.67 ms | +6.5% |
+| 3 | 21.24 / 232.06 ms | 22.11 / 241.61 ms | +4.1% |
+| 4 | 22.77 / 295.33 ms | 19.61 / 331.72 ms | -13.9% |
 
-Those measurements predate the skeletal-only and GPU-preparation shortcuts,
-but they show the scheduling cost: batch 4 violates the 300 ms requirement,
-and batch 2 leaves little budget for capture, transport, retargeting, and robot
-control. The optimized single-frame wrapper now exceeds the old batch-4
-throughput while keeping p95 latency near 94 ms, so temporal batch size 1 is
-intentional. Offline processing can still use larger batches when throughput,
-not response time, is the objective.
+These results make batch 1 inline the low-latency choice, batch 2 with prefetch
+a useful middle point, batch 3 with prefetch a higher-throughput choice, and
+batch 4 inline the maximum-throughput choice measured here. Actual camera
+content can change detector time and therefore the exact crossover. The
+batch-3 output differed from batch 1 by 0.115 mm mean joint position and 0.038
+degrees mean joint rotation on the repository example. Supplying prefetched
+detections instead of detecting inline changed positions by at most 0.00054 mm
+and rotation-matrix elements by at most `8.3e-6`.
+
+The fixed single-frame profile improved the complete path by only about 1%, so
+it is not deployed as a separate engine. The multi-profile engine is useful at
+larger batches: its exact batch-12 profile made the backbone about 4.3% faster
+than one flexible 3-to-12 profile, while storing all exact profiles in one
+roughly 1.6 GB engine. Choose the point on the measured throughput/latency curve
+that fits the robot controller, and leave headroom for transport, retargeting,
+and robot-side control.

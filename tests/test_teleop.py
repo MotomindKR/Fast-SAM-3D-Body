@@ -6,7 +6,12 @@ import numpy as np
 import pytest
 
 from teleop.filtering import CausalSkeletonFilter
-from teleop.pipeline import SkeletonTeleopPipeline, _LatestFrameSlot, _timestamp_ns
+from teleop.pipeline import (
+    SkeletonTeleopPipeline,
+    _LatestFrameBatchSlot,
+    _LatestFrameSlot,
+    _timestamp_ns,
+)
 from teleop.publishers import (
     CallbackPublisher,
     decode_skeleton_message,
@@ -97,6 +102,17 @@ def test_latest_frame_slot_overwrites_stale_frame():
     assert slot.get().frame_id == 2
 
 
+def test_latest_frame_batch_slot_keeps_newest_complete_batch():
+    slot = _LatestFrameBatchSlot(2)
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    frames = [VideoFrame(image, index, index, index) for index in range(3)]
+
+    assert slot.put(frames[0]) is False
+    assert slot.put(frames[1]) is False
+    assert slot.put(frames[2]) is True
+    assert [frame.frame_id for frame in slot.get()] == [1, 2]
+
+
 def test_timestamp_normalization():
     assert _timestamp_ns(2.5) == 2_500_000_000
     assert _timestamp_ns(2) == 2_000_000_000
@@ -141,7 +157,7 @@ class _FakeSource:
         if self.index >= self.frame_count:
             return None, None
         image = np.zeros((4, 4, 3), dtype=np.uint8)
-        timestamp = 1_000_000_000 + self.index * 33_333_333
+        timestamp = 1_000_000_000_000 + self.index * 33_333_333
         self.index += 1
         return image, timestamp
 
@@ -163,6 +179,30 @@ class _FakeEstimator:
                 "person_confidence": 1.0,
             }
         ]
+
+
+class _FakeBatchEstimator(_FakeEstimator):
+    def process_image_batch(self, images, **_kwargs):
+        return [self.process_one_image()[0] for _ in images]
+
+
+class _FakePrefetchEstimator(_FakeBatchEstimator):
+    def __init__(self):
+        self.detected = 0
+        self.used_detections = 0
+
+    def detect_one_image(self, _image, **_kwargs):
+        self.detected += 1
+        return {
+            "boxes": np.ones((1, 4), dtype=np.float32),
+            "keypoints": np.ones((1, 17, 3), dtype=np.float32),
+            "scores": np.ones(1, dtype=np.float32),
+        }
+
+    def process_image_batch(self, images, detection_results=None, **_kwargs):
+        assert detection_results is not None
+        self.used_detections += len(detection_results)
+        return [self.process_one_image()[0] for _ in images]
 
 
 def test_pipeline_drains_latest_frame_and_closes_source():
@@ -198,3 +238,66 @@ def test_pipeline_surfaces_inference_failure():
     )
     with pytest.raises(RuntimeError, match="inference failed"):
         pipeline.run()
+
+
+def test_pipeline_processes_a_bounded_temporal_batch():
+    source = _FakeSource(4)
+    received = []
+    pipeline = SkeletonTeleopPipeline(
+        estimator=_FakeBatchEstimator(),
+        source=source,
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        publisher=CallbackPublisher(received.append),
+        joint_set="all",
+        realtime_playback=False,
+        temporal_batch_size=2,
+    )
+    pipeline.run()
+
+    assert source.released
+    assert len(received) in (2, 4)
+    assert len(received) % 2 == 0
+    assert [frame.frame_id for frame in received] == sorted(
+        frame.frame_id for frame in received
+    )
+    assert received[-1].frame_id == 3
+
+
+def test_pipeline_prefetches_detections_without_losing_frame_order():
+    source = _FakeSource(4)
+    received = []
+    estimator = _FakePrefetchEstimator()
+    pipeline = SkeletonTeleopPipeline(
+        estimator=estimator,
+        source=source,
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        publisher=CallbackPublisher(received.append),
+        joint_set="all",
+        realtime_playback=True,
+        temporal_batch_size=2,
+        prefetch_detections=True,
+    )
+    pipeline.run()
+
+    assert source.released
+    assert len(received) in (2, 4)
+    assert len(received) % 2 == 0
+    assert [frame.frame_id for frame in received] == sorted(
+        frame.frame_id for frame in received
+    )
+    assert received[-1].frame_id == 3
+    assert estimator.detected >= len(received)
+    assert estimator.used_detections == len(received)
+
+
+def test_detection_prefetch_requires_single_person_safety():
+    with pytest.raises(ValueError, match="strict single-person"):
+        SkeletonTeleopPipeline(
+            estimator=_FakePrefetchEstimator(),
+            source=_FakeSource(1),
+            camera_intrinsics=np.eye(3, dtype=np.float32),
+            publisher=CallbackPublisher(lambda _frame: None),
+            joint_set="all",
+            strict_single_person=False,
+            prefetch_detections=True,
+        )

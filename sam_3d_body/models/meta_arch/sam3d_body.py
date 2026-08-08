@@ -279,23 +279,28 @@ def _prepare_hand_batches_gpu(img, left_xyxy, right_xyxy, cam_int, output_size=(
         left_xyxy_flipped: flipped left hand bbox (numpy array)
     """
     out_h, out_w = output_size
-    if isinstance(img, torch.Tensor) and img.ndim == 3 and img.shape[0] == 3:
-        H, W = img.shape[1:]
-    else:
-        H, W = img.shape[:2]
-
-    # 1. Upload image to GPU (once)
+    # 1. Upload image(s) to GPU. A temporal batch has one image per box;
+    # regular single-image multi-person inference expands its one image below.
     if isinstance(img, np.ndarray):
-        img_tensor = torch.from_numpy(img).to(device)  # (H, W, 3)
+        img_tensor = torch.from_numpy(np.ascontiguousarray(img)).to(device)
     else:
         img_tensor = img.to(device)
 
-    # Convert to (3, H, W) format
-    if img_tensor.dim() == 3 and img_tensor.shape[-1] == 3:
-        img_tensor = img_tensor.permute(2, 0, 1)  # (H, W, 3) -> (3, H, W)
-
-    # 2. Flip image for left hand (GPU operation)
-    img_flipped = torch.flip(img_tensor, dims=[2])  # Horizontal flip
+    if img_tensor.dim() == 3:
+        if img_tensor.shape[-1] == 3:
+            img_tensor = img_tensor.permute(2, 0, 1)
+        if img_tensor.shape[0] != 3:
+            raise ValueError(f"Expected three image channels, got {img_tensor.shape}")
+        image_batch = img_tensor.unsqueeze(0)
+    elif img_tensor.dim() == 4:
+        if img_tensor.shape[-1] == 3:
+            img_tensor = img_tensor.permute(0, 3, 1, 2)
+        if img_tensor.shape[1] != 3:
+            raise ValueError(f"Expected three image channels, got {img_tensor.shape}")
+        image_batch = img_tensor
+    else:
+        raise ValueError(f"Expected CHW/HWC or NCHW/NHWC images, got {img_tensor.shape}")
+    _, _, H, W = image_batch.shape
 
     # 3. Compute flipped left hand bbox
     left_xyxy_t = torch.as_tensor(left_xyxy, dtype=torch.float32, device=device)
@@ -305,6 +310,16 @@ def _prepare_hand_batches_gpu(img, left_xyxy, right_xyxy, cam_int, output_size=(
 
     # Get number of persons
     N = left_xyxy_t.shape[0]
+    if image_batch.shape[0] == 1:
+        image_batch = image_batch.expand(N, -1, -1, -1)
+    elif image_batch.shape[0] != N:
+        raise ValueError(
+            f"Expected one image or one image per hand pair; got "
+            f"{image_batch.shape[0]} images and {N} pairs"
+        )
+
+    # 2. Flip each image for its left-hand crop.
+    image_batch_flipped = torch.flip(image_batch, dims=[3])
 
     # 4. Apply padding and compute final crop_size (matching CPU version's transform chain)
     # CPU version processing flow:
@@ -378,8 +393,8 @@ def _prepare_hand_batches_gpu(img, left_xyxy, right_xyxy, cam_int, output_size=(
 
     # 6. GPU crop - need to expand image to batch form
     # grid_sample requires input: (N, C, H, W), grid: (N, out_h, out_w, 2)
-    img_flipped_batch = img_flipped.unsqueeze(0).expand(N, -1, -1, -1).float()  # (N, 3, H, W)
-    img_tensor_batch = img_tensor.unsqueeze(0).expand(N, -1, -1, -1).float()  # (N, 3, H, W)
+    img_flipped_batch = image_batch_flipped.float()
+    img_tensor_batch = image_batch.float()
 
     cropped_left = F.grid_sample(
         img_flipped_batch, grid_left,
@@ -1961,19 +1976,31 @@ class SAM3DBody(BaseModel):
             hand_keypoints,
             hand_condition,
         )
+        body_count = body_embeddings.shape[0]
+        hand_count = hand_embeddings.shape[0]
         use_graph = (
             os.environ.get("DECODER_CUDA_GRAPH", "0") == "1"
             and not self.training
             and body_embeddings.is_cuda
-            and body_embeddings.shape[0] == 1
-            and hand_embeddings.shape[0] == 2
-            and self.body_batch_idx == [0]
-            and self.hand_batch_idx == [1, 2]
+            and body_count > 0
+            and hand_count == 2 * body_count
+            and self.body_batch_idx == list(range(body_count))
+            and self.hand_batch_idx == list(range(body_count, 3 * body_count))
         )
         if not use_graph:
             return self._forward_decoders_combined_eager(*inputs, batch)
 
-        graph = getattr(self, "_combined_decoder_cuda_graph", None)
+        graph_key = (
+            body_count,
+            hand_count,
+            tuple(body_embeddings.shape[1:]),
+            tuple(hand_embeddings.shape[1:]),
+        )
+        graphs = getattr(self, "_combined_decoder_cuda_graphs", None)
+        if graphs is None:
+            graphs = {}
+            self._combined_decoder_cuda_graphs = graphs
+        graph = graphs.get(graph_key)
         if graph is None:
             graph = FixedShapeCudaGraph(
                 lambda static_inputs, static_batch: (
@@ -1986,7 +2013,7 @@ class SAM3DBody(BaseModel):
                 batch_keys=_DECODER_GRAPH_BATCH_KEYS,
                 constant_batch_keys=("img",),
             )
-            self._combined_decoder_cuda_graph = graph
+            graphs[graph_key] = graph
         elif not graph.matches(inputs, batch):
             return self._forward_decoders_combined_eager(*inputs, batch)
 
@@ -3422,13 +3449,14 @@ class SAM3DBody(BaseModel):
                 override_interm_layers=override_interm_layers,
             )
 
+        body_count = image_embeddings.shape[0]
         use_graph = (
             os.environ.get("DECODER_CUDA_GRAPH", "0") == "1"
             and not self.training
             and image_embeddings.is_cuda
-            and image_embeddings.shape[0] == 1
-            and keypoints.shape == (1, 4, 3)
-            and self.body_batch_idx == [0]
+            and body_count > 0
+            and keypoints.shape == (body_count, 4, 3)
+            and self.body_batch_idx == list(range(body_count))
             and not self.hand_batch_idx
         )
         if not use_graph:
@@ -3440,7 +3468,16 @@ class SAM3DBody(BaseModel):
             if override_interm_layers is None
             else tuple(sorted(override_interm_layers)),
         )
-        graph = getattr(self, "_keypoint_decoder_cuda_graph", None)
+        graph_key = (
+            body_count,
+            tuple(image_embeddings.shape[1:]),
+            options,
+        )
+        graphs = getattr(self, "_keypoint_decoder_cuda_graphs", None)
+        if graphs is None:
+            graphs = {}
+            self._keypoint_decoder_cuda_graphs = graphs
+        graph = graphs.get(graph_key)
         if graph is None:
             batch_keys = tuple(
                 key
@@ -3456,12 +3493,8 @@ class SAM3DBody(BaseModel):
                 batch_keys=batch_keys,
                 constant_batch_keys=("img",),
             )
-            self._keypoint_decoder_cuda_graph = graph
-            self._keypoint_decoder_cuda_graph_options = options
-        elif (
-            getattr(self, "_keypoint_decoder_cuda_graph_options", None) != options
-            or not graph.matches(inputs, batch)
-        ):
+            graphs[graph_key] = graph
+        elif not graph.matches(inputs, batch):
             return eager()
 
         return graph.replay(inputs, batch)

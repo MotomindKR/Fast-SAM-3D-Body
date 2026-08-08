@@ -5,8 +5,13 @@ import os
 import pytest
 import torch
 
-from run_skeleton_teleop import configure_profile, default_backbone_engine
-from sam_3d_body.data.utils.gpu_batch import _stacked_pixel_grid
+from run_skeleton_teleop import (
+    configure_profile,
+    default_backbone_engine,
+    default_batched_backbone_engine,
+)
+from sam_3d_body.data.utils.gpu_batch import _stacked_pixel_grid, prepare_batch_gpu
+from sam_3d_body.models.backbones.dinov3_tensorrt import TRTDinov3Backbone
 from sam_3d_body.utils.cuda_graph import FixedShapeCudaGraph
 
 
@@ -34,9 +39,58 @@ def test_profile_selects_engine_by_spatial_size(tmp_path, monkeypatch):
 
     assert default_backbone_engine(512).endswith("backbone_dinov3_fp16.engine")
     assert default_backbone_engine(448).endswith("backbone_dinov3_448_fp16.engine")
+    assert default_batched_backbone_engine(512).endswith(
+        "backbone_dinov3_batched_fp16.engine"
+    )
     assert environment["DECODER_CUDA_GRAPH"] == "1"
     assert environment["USE_TRT_BACKBONE"] == "0"
     assert "TRT_BACKBONE_PATH" not in environment
+
+
+def test_tensorrt_profile_selection_prefers_exact_optimum():
+    backbone = object.__new__(TRTDinov3Backbone)
+    backbone._profile_shapes = [
+        ((3, 3, 512, 512), (3, 3, 512, 512), (3, 3, 512, 512)),
+        ((3, 3, 512, 512), (6, 3, 512, 512), (12, 3, 512, 512)),
+        ((12, 3, 512, 512), (12, 3, 512, 512), (12, 3, 512, 512)),
+    ]
+
+    assert backbone._select_profile((3, 3, 512, 512)) == 0
+    assert backbone._select_profile((6, 3, 512, 512)) == 1
+    assert backbone._select_profile((12, 3, 512, 512)) == 2
+    with pytest.raises(RuntimeError, match="No TensorRT optimization profile"):
+        backbone._select_profile((15, 3, 512, 512))
+
+
+def test_gpu_batch_preparation_pairs_each_image_with_its_box():
+    images = torch.stack(
+        [
+            torch.zeros(3, 4, 4, dtype=torch.uint8),
+            torch.full((3, 4, 4), 255, dtype=torch.uint8),
+        ]
+    )
+    boxes = torch.tensor([[0, 0, 4, 4], [0, 0, 4, 4]], dtype=torch.float32)
+    batch = prepare_batch_gpu(
+        images,
+        boxes,
+        torch.eye(3).unsqueeze(0),
+        output_size=(2, 2),
+        padding=1.0,
+        device="cpu",
+    )
+    second_only = prepare_batch_gpu(
+        images[1],
+        boxes[1:2],
+        torch.eye(3).unsqueeze(0),
+        output_size=(2, 2),
+        padding=1.0,
+        device="cpu",
+    )
+
+    assert batch["_full_image_gpu"].shape == (2, 3, 4, 4)
+    torch.testing.assert_close(batch["img"][0, 0], torch.zeros(3, 2, 2))
+    torch.testing.assert_close(batch["img"][0, 1], second_only["img"][0, 0])
+    assert batch["img"][0, 1].mean() > 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
