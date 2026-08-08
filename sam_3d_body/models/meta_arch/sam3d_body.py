@@ -3302,9 +3302,9 @@ class SAM3DBody(BaseModel):
         import os
         # Environment variables control IntermPred configuration for keypoint prompting
         # KEYPOINT_PROMPT_INTERM_LAYERS=0,1,2,3 specifies layer list (higher priority)
-        # KEYPOINT_PROMPT_INTERM_INTERVAL=999 interval mode, default skips all intermediate predictions
+        # Keep the trained every-layer update behavior unless explicitly overridden.
         env_kp_layers = os.environ.get('KEYPOINT_PROMPT_INTERM_LAYERS')
-        env_kp_interval = os.environ.get('KEYPOINT_PROMPT_INTERM_INTERVAL', '999')
+        env_kp_interval = os.environ.get('KEYPOINT_PROMPT_INTERM_INTERVAL', '1')
 
         if env_kp_layers:
             # Parse comma-separated layer index list
