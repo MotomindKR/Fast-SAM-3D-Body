@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from teleop.filtering import CausalSkeletonFilter
+from teleop.metrics import PipelineMetrics
 from teleop.pipeline import (
     SkeletonTeleopPipeline,
     _LatestFrameBatchSlot,
@@ -119,6 +120,19 @@ def test_timestamp_normalization():
     assert _timestamp_ns(2_000_000_000_000) == 2_000_000_000_000
 
 
+def test_metrics_keep_detector_queue_and_pose_stages_separate():
+    metrics = PipelineMetrics()
+    metrics.record_detection(4.0)
+    metrics.record(pose_ms=10.0, queue_ms=5.0, latency_ms=20.0)
+
+    stats = metrics.snapshot()
+    assert stats["detection_p50_ms"] == 4.0
+    assert stats["queue_p50_ms"] == 5.0
+    assert stats["pose_p50_ms"] == 10.0
+    assert stats["inference_p50_ms"] == stats["pose_p50_ms"]
+    assert stats["latency_p50_ms"] == 20.0
+
+
 def test_binary_protocol_round_trip():
     names = ("body_world", "root")
     adapter = MHRSkeletonAdapter(names, (-1, 0), joint_set="all")
@@ -141,6 +155,9 @@ def test_binary_protocol_round_trip():
 
     assert decoded["topic"] == "pose"
     assert decoded["metadata"]["frame_id"] == 3
+    assert decoded["metadata"]["inference_ms"] == 4.0
+    assert decoded["metadata"]["pose_ms"] == 4.0
+    assert decoded["metadata"]["detection_ms"] is None
     np.testing.assert_array_equal(decoded["joint_positions"], positions)
     np.testing.assert_array_equal(decoded["joint_confidence"], [0.75, 0.75])
 
@@ -170,6 +187,7 @@ class _FakeEstimator:
     mhr_joint_parents = np.array([-1, 0], dtype=np.int32)
 
     def process_one_image(self, *_args, **_kwargs):
+        self.last_frame_detection_ms = (0.01,)
         return [
             {
                 "joint_positions": np.zeros((2, 3), dtype=np.float32),
@@ -220,7 +238,12 @@ def test_pipeline_drains_latest_frame_and_closes_source():
 
     assert source.released
     assert received[-1].frame_id == 4
-    assert pipeline.metrics.snapshot()["captured"] == 5
+    assert received[-1].pose_ms is not None
+    assert received[-1].queue_ms is not None
+    stats = pipeline.metrics.snapshot()
+    assert stats["captured"] == 5
+    assert stats["detection_p50_ms"] == pytest.approx(0.01)
+    assert stats["pose_p50_ms"] == stats["inference_p50_ms"]
 
 
 def test_pipeline_surfaces_inference_failure():
@@ -288,6 +311,9 @@ def test_pipeline_prefetches_detections_without_losing_frame_order():
     assert received[-1].frame_id == 3
     assert estimator.detected >= len(received)
     assert estimator.used_detections == len(received)
+    assert received[-1].detection_ms is not None
+    assert received[-1].pose_ms is not None
+    assert received[-1].queue_ms is not None
 
 
 def test_detection_prefetch_requires_single_person_safety():

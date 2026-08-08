@@ -127,7 +127,10 @@ python convert_backbone_tensorrt.py --convert_trt \
   --fixed-batch-profiles 3,6,9,12
 ```
 
-All generated engines are stored under `./checkpoints/`.
+All generated engines are stored under `./checkpoints/` with adjacent JSON
+manifests. Full-model image sizes must be multiples of 64; 384, 448, and 512
+are tested. See the teleop guide for the benchmark matrix runner and measured
+speed/accuracy tradeoffs.
 
 ## Real-World Deployment
 

@@ -294,6 +294,7 @@ class SAM3DBodyEstimator:
         self.image_embeddings = None
         self.output = None
         self.prev_prompt = []
+        self.last_frame_detection_ms = ()
 
         t0 = time.time()
         is_image_batch = isinstance(img, np.ndarray) and img.ndim == 4
@@ -334,9 +335,12 @@ class SAM3DBodyEstimator:
                         f"Expected {len(img)} detection results, got "
                         f"{len(detection_results)}"
                     )
+                detection_times_ms = [0.0] * len(detection_results)
             else:
                 detection_results = []
+                detection_times_ms = []
                 for frame_rgb in img:
+                    detection_start_ns = time.perf_counter_ns()
                     detection_results.append(
                         self.detect_one_image(
                             frame_rgb,
@@ -345,6 +349,10 @@ class SAM3DBodyEstimator:
                             nms_thr=nms_thr,
                         )
                     )
+                    detection_times_ms.append(
+                        (time.perf_counter_ns() - detection_start_ns) / 1e6
+                    )
+            self.last_frame_detection_ms = tuple(detection_times_ms)
             frame_detection_counts = []
             for detection in detection_results:
                 if not isinstance(detection, dict):
@@ -381,7 +389,9 @@ class SAM3DBodyEstimator:
         elif bboxes is not None:
             boxes = bboxes.reshape(-1, 4)
             self.is_crop = True
+            self.last_frame_detection_ms = (0.0,)
         elif self.detector is not None:
+            detection_start_ns = time.perf_counter_ns()
             if image_format == "rgb":
                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
                 image_format = "bgr"
@@ -395,6 +405,9 @@ class SAM3DBodyEstimator:
                 default_to_full_image=False,
             )
             _timing_sync()
+            self.last_frame_detection_ms = (
+                (time.perf_counter_ns() - detection_start_ns) / 1e6,
+            )
 
             # Handle yolo_pose detector which returns dict with boxes and keypoints
             if isinstance(detection_result, dict):
@@ -413,6 +426,7 @@ class SAM3DBodyEstimator:
         else:
             boxes = np.array([0, 0, width, height]).reshape(1, 4)
             self.is_crop = False
+            self.last_frame_detection_ms = (0.0,)
         print(f"        [process_one_image] human_detection: {time.time() - t0:.4f}s")
 
         self.last_detection_count = len(boxes)

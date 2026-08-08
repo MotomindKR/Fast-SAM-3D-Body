@@ -13,6 +13,11 @@ import os
 import torch
 from torch import nn
 
+from sam_3d_body.utils.tensorrt_manifest import (
+    load_engine_manifest,
+    validate_backbone_manifest,
+)
+
 
 class TRTDinov3Backbone(nn.Module):
     """
@@ -57,6 +62,15 @@ class TRTDinov3Backbone(nn.Module):
         self._execution_stream = None
         self._active_profile_index = 0
         self._profile_shapes = []
+        manifest = load_engine_manifest(engine_path)
+        if manifest is not None:
+            validate_backbone_manifest(
+                engine_path,
+                manifest,
+                image_size=(output_size[0] * patch_size, output_size[1] * patch_size),
+                embed_dim=embed_dim,
+                output_size=output_size,
+            )
 
     def _init_engine(self):
         """Initialize TensorRT engine (lazy loading)."""
@@ -92,6 +106,25 @@ class TRTDinov3Backbone(nn.Module):
             )
             for profile_index in range(self._engine.num_optimization_profiles)
         ]
+        expected_spatial_shape = (
+            self.output_size[0] * self.patch_size,
+            self.output_size[1] * self.patch_size,
+        )
+        for minimum, optimum, maximum in self._profile_shapes:
+            for shape in (minimum, optimum, maximum):
+                if tuple(shape[1:]) != (3, *expected_spatial_shape):
+                    raise RuntimeError(
+                        f"TensorRT engine input shape {shape} does not match "
+                        f"configured shape {(3, *expected_spatial_shape)}"
+                    )
+        declared_output_shape = tuple(
+            int(value) for value in self._engine.get_tensor_shape(self.output_name)
+        )
+        if declared_output_shape[1:] != (self.embed_dim, *self.output_size):
+            raise RuntimeError(
+                f"TensorRT engine output shape {declared_output_shape} does not "
+                f"match {(-1, self.embed_dim, *self.output_size)}"
+            )
 
         if self._dedicated_stream_enabled:
             self._execution_stream = torch.cuda.Stream()

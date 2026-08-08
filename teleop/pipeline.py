@@ -31,6 +31,8 @@ class _DetectedFrame:
     video_frame: VideoFrame
     image_rgb: np.ndarray
     detection_result: dict
+    detection_start_ns: int
+    detection_end_ns: int
 
 
 class _LatestFrameSlot:
@@ -261,6 +263,7 @@ class SkeletonTeleopPipeline:
                 self.metrics.increment("captured")
                 if self._capture_slot.put(frame):
                     self.metrics.increment("overwritten")
+                    self.metrics.increment("capture_overwritten")
         except BaseException as error:
             self._exception = error
         finally:
@@ -286,7 +289,8 @@ class SkeletonTeleopPipeline:
                         detection_result = self.estimator.detect_one_image(
                             image_rgb, bbox_thr=self.bbox_threshold
                         )
-                detection_ms = (time.perf_counter_ns() - detection_start_ns) / 1e6
+                detection_end_ns = time.perf_counter_ns()
+                detection_ms = (detection_end_ns - detection_start_ns) / 1e6
                 self.metrics.record_detection(detection_ms)
 
                 detection_count = len(detection_result.get("boxes", ()))
@@ -299,9 +303,12 @@ class SkeletonTeleopPipeline:
                     video_frame=video_frame,
                     image_rgb=image_rgb,
                     detection_result=detection_result,
+                    detection_start_ns=detection_start_ns,
+                    detection_end_ns=detection_end_ns,
                 )
                 if self._slot.put(detected_frame):
                     self.metrics.increment("overwritten")
+                    self.metrics.increment("pose_overwritten")
         except BaseException as error:
             self._exception = error
         finally:
@@ -357,6 +364,57 @@ class SkeletonTeleopPipeline:
                     )
                 inference_end_ns = time.perf_counter_ns()
                 inference_ms = (inference_end_ns - inference_start_ns) / 1e6
+                if self.prefetch_detections:
+                    pose_start_ns = inference_start_ns
+                    pose_ms = inference_ms
+                    detection_times_ms = [
+                        (item.detection_end_ns - item.detection_start_ns) / 1e6
+                        for item in slot_items
+                    ]
+                    queue_times_ms = [
+                        (
+                            max(
+                                item.detection_start_ns
+                                - item.video_frame.capture_monotonic_ns,
+                                0,
+                            )
+                            + max(pose_start_ns - item.detection_end_ns, 0)
+                        )
+                        / 1e6
+                        for item in slot_items
+                    ]
+                else:
+                    measured_detection_ms = tuple(
+                        float(value)
+                        for value in getattr(
+                            self.estimator, "last_frame_detection_ms", ()
+                        )
+                    )
+                    if len(measured_detection_ms) != len(video_frames):
+                        measured_detection_ms = (0.0,) * len(video_frames)
+                    detection_times_ms = list(measured_detection_ms)
+                    for detection_ms in detection_times_ms:
+                        self.metrics.record_detection(detection_ms)
+                    pose_ms = max(inference_ms - sum(detection_times_ms), 0.0)
+                    pose_start_ns = inference_end_ns - int(pose_ms * 1e6)
+                    detection_cursor_ns = inference_start_ns
+                    queue_times_ms = []
+                    for video_frame, detection_ms in zip(
+                        video_frames, detection_times_ms
+                    ):
+                        detection_end_ns = detection_cursor_ns + int(detection_ms * 1e6)
+                        queue_times_ms.append(
+                            (
+                                max(
+                                    detection_cursor_ns
+                                    - video_frame.capture_monotonic_ns,
+                                    0,
+                                )
+                                + max(pose_start_ns - detection_end_ns, 0)
+                            )
+                            / 1e6
+                        )
+                        detection_cursor_ns = detection_end_ns
 
                 if (
                     self.temporal_batch_size == 1
@@ -389,7 +447,7 @@ class SkeletonTeleopPipeline:
                     raise RuntimeError(
                         f"Expected {len(video_frames)} skeletal outputs, got {len(outputs)}"
                     )
-                for video_frame, raw in zip(video_frames, outputs):
+                for index, (video_frame, raw) in enumerate(zip(video_frames, outputs)):
                     publish_ns = time.perf_counter_ns()
                     skeleton = self.adapter.convert(
                         raw,
@@ -397,7 +455,10 @@ class SkeletonTeleopPipeline:
                         source_timestamp_ns=video_frame.source_timestamp_ns,
                         capture_monotonic_ns=video_frame.capture_monotonic_ns,
                         publish_monotonic_ns=publish_ns,
-                        inference_ms=inference_ms,
+                        inference_ms=pose_ms,
+                        detection_ms=detection_times_ms[index],
+                        queue_ms=queue_times_ms[index],
+                        pose_ms=pose_ms,
                     )
                     skeleton = self.filter.update(skeleton)
                     skeleton = replace(
@@ -407,8 +468,9 @@ class SkeletonTeleopPipeline:
                     if not published:
                         self.metrics.increment("publisher_dropped")
                     self.metrics.record(
-                        skeleton.inference_ms,
-                        skeleton.latency_ms,
+                        pose_ms=pose_ms,
+                        queue_ms=queue_times_ms[index],
+                        latency_ms=skeleton.latency_ms,
                         published=published,
                     )
                     with self._output_condition:

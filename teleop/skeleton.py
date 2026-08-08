@@ -203,6 +203,9 @@ class MHRSkeletonAdapter:
         capture_monotonic_ns: int,
         publish_monotonic_ns: int,
         inference_ms: float,
+        detection_ms: float | None = None,
+        queue_ms: float | None = None,
+        pose_ms: float | None = None,
     ) -> SkeletonFrame:
         positions_all = np.asarray(raw["joint_positions"], dtype=np.float32)
         rotations_all = np.asarray(raw["joint_global_rotations"], dtype=np.float32)
@@ -262,4 +265,7 @@ class MHRSkeletonAdapter:
             joint_confidence=confidence,
             tracking_confidence=person_confidence,
             inference_ms=inference_ms,
+            detection_ms=detection_ms,
+            queue_ms=queue_ms,
+            pose_ms=inference_ms if pose_ms is None else pose_ms,
         )

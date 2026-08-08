@@ -21,6 +21,20 @@ DEFAULT_YOLO_ENGINE = "checkpoints/yolo/yolo11m-pose.engine"
 DEFAULT_BACKBONE_ENGINE = (
     "checkpoints/sam-3d-body-dinov3/backbone_trt/backbone_dinov3_fp16.engine"
 )
+MODEL_IMAGE_SIZE_ALIGNMENT = 64
+
+
+def image_size_argument(value: str) -> int:
+    try:
+        image_size = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("image size must be an integer") from error
+    if image_size <= 0 or image_size % MODEL_IMAGE_SIZE_ALIGNMENT:
+        raise argparse.ArgumentTypeError(
+            "image size must be a positive multiple of "
+            f"{MODEL_IMAGE_SIZE_ALIGNMENT} for the full pose decoder"
+        )
+    return image_size
 
 
 def default_backbone_engine(image_size: int) -> str:
@@ -105,6 +119,18 @@ def format_number(value: float) -> str:
     return "n/a" if not math.isfinite(value) else f"{value:.1f}"
 
 
+def json_compatible(value):
+    """Replace non-finite floats so persisted reports are strict JSON."""
+
+    if isinstance(value, dict):
+        return {key: json_compatible(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_compatible(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Publish a low-latency native MHR skeleton from a video stream"
@@ -130,7 +156,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile", choices=("quality", "balanced", "fast"), default="balanced"
     )
-    parser.add_argument("--image-size", type=int, choices=(384, 448, 512), default=512)
+    parser.add_argument(
+        "--image-size",
+        type=image_size_argument,
+        default=512,
+        help="Square crop size; requires a matching engine and must be divisible by 64",
+    )
     parser.add_argument("--yolo-engine", default=DEFAULT_YOLO_ENGINE)
     parser.add_argument(
         "--backbone-engine",
@@ -171,6 +202,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not pace file input according to its timestamps",
     )
     parser.add_argument("--stats-interval", type=float, default=2.0)
+    parser.add_argument(
+        "--metrics-json",
+        help="Write configuration and final metrics as strict machine-readable JSON",
+    )
     return parser
 
 
@@ -191,6 +226,11 @@ def main() -> int:
 
     # Import model modules only after the profile environment has been fixed.
     from mocap.core.setup_estimator import build_default_estimator
+    from sam_3d_body.utils.tensorrt_manifest import (
+        load_engine_manifest,
+        manifest_path,
+        sha256_file,
+    )
     from teleop.pipeline import SkeletonTeleopPipeline
     from teleop.publishers import CallbackPublisher, ZMQSkeletonPublisher
     from teleop.sources import OpenCVSource, load_camera_intrinsics
@@ -219,6 +259,8 @@ def main() -> int:
         fps=args.camera_fps,
         fourcc=args.camera_fourcc,
     )
+    source_fps = source.fps
+    source_frame_size = source.frame_size
     publisher = (
         CallbackPublisher(lambda frame: None)
         if args.no_output
@@ -268,13 +310,14 @@ def main() -> int:
                 stats = pipeline.metrics.snapshot()
                 print(
                     "capture={capture_fps:.1f}fps publish={publish_fps:.1f}fps "
-                    "{stage}_p50={infer}ms latency_p50/p95={p50}/{p95}ms "
+                    "detect/pose_p50={detect}/{pose}ms "
+                    "latency_p50/p95={p50}/{p95}ms "
                     "overwritten={overwritten} no_person={no_person} "
                     "multi_person={multi_person}".format(
                         capture_fps=stats["capture_fps"],
                         publish_fps=stats["publish_fps"],
-                        stage=("pose" if args.nonblocking_detection else "infer"),
-                        infer=format_number(stats["inference_p50_ms"]),
+                        detect=format_number(stats["detection_p50_ms"]),
+                        pose=format_number(stats["pose_p50_ms"]),
                         p50=format_number(stats["latency_p50_ms"]),
                         p95=format_number(stats["latency_p95_ms"]),
                         overwritten=stats["overwritten"],
@@ -290,6 +333,62 @@ def main() -> int:
 
     stats = pipeline.metrics.snapshot()
     print(json.dumps(stats, indent=2, allow_nan=True))
+    if args.metrics_json:
+        active_backbone_engine = os.environ.get("TRT_BACKBONE_PATH")
+        backbone_manifest = (
+            load_engine_manifest(active_backbone_engine)
+            if active_backbone_engine is not None
+            else None
+        )
+        backbone_identity = None
+        if backbone_manifest is not None:
+            backbone_identity = {
+                "manifest": str(manifest_path(active_backbone_engine)),
+                "engine_size_bytes": Path(active_backbone_engine).stat().st_size,
+                "engine_sha256": backbone_manifest.get("engine_sha256"),
+                "tensorrt_version": backbone_manifest.get("tensorrt_version"),
+                "num_optimization_profiles": backbone_manifest.get(
+                    "num_optimization_profiles"
+                ),
+                "build": backbone_manifest.get("build"),
+            }
+        yolo_path = Path(args.yolo_engine)
+        yolo_identity = (
+            {
+                "engine_size_bytes": yolo_path.stat().st_size,
+                "engine_sha256": sha256_file(yolo_path),
+            }
+            if yolo_path.is_file()
+            else None
+        )
+        report = json_compatible(
+            {
+                "schema_version": 1,
+                "configuration": {
+                    "source": args.source,
+                    "profile": args.profile,
+                    "image_size": args.image_size,
+                    "temporal_batch_size": args.temporal_batch_size,
+                    "detection_mode": (
+                        "prefetch" if args.nonblocking_detection else "inline"
+                    ),
+                    "realtime_playback": not args.no_realtime_playback,
+                    "yolo_engine": args.yolo_engine,
+                    "yolo_identity": yolo_identity,
+                    "backbone_engine": active_backbone_engine,
+                    "backbone_identity": backbone_identity,
+                    "source_fps": source_fps,
+                    "source_frame_size": list(source_frame_size),
+                },
+                "metrics": stats,
+            }
+        )
+        metrics_path = Path(args.metrics_json)
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_path.write_text(
+            json.dumps(report, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
     if math.isfinite(float(stats["latency_p95_ms"])) and stats["latency_p95_ms"] > 300:
         print(
             "WARNING: measured p95 latency exceeded the 300 ms target", file=sys.stderr

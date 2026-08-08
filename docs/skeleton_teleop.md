@@ -42,11 +42,15 @@ person/pose alignment regression in testing. Available profiles are:
 | `fast` | off | off | pruned | Experimental; alignment can fail |
 
 Each DINOv3 TensorRT engine has a fixed spatial shape. The wrapper automatically
-selects the matching 512 or 448 engine when it exists and otherwise falls back
-to PyTorch. Build the optional 448 engine without replacing the 512 engine:
+selects the matching engine when it exists and otherwise falls back to PyTorch
+for a single-frame run. The tested sizes are 384, 448, and 512. Full-model input
+sizes must be multiples of 64 so the `/16` feature grid remains divisible by
+four; the CLI rejects other sizes before loading the model. Build an optional
+lower-resolution engine without replacing the 512 engine:
 
 ```bash
 python convert_backbone_tensorrt.py --all --image-size 448
+# or: python convert_backbone_tensorrt.py --all --image-size 384
 ```
 
 For higher throughput while generally targeting sub-300 ms wrapper latency,
@@ -73,6 +77,20 @@ tested inline setting, but detector prefetch hurts it because the GPU is already
 saturated. The 300 ms value used below is a preferred operating target, not a
 hard runtime limit.
 
+Every new backbone engine also gets an adjacent `.engine.json` manifest with
+its SHA-256, TensorRT/CUDA/GPU build identity, tensor shapes, and optimization
+profiles. At startup the wrapper rejects spatial/profile and GPU-architecture
+mismatches before inference. To add manifests to existing local engines:
+
+```bash
+python convert_backbone_tensorrt.py \
+  --write-manifest checkpoints/sam-3d-body-dinov3/backbone_trt/backbone_dinov3_fp16.engine
+```
+
+Set `TRT_VERIFY_ENGINE_SHA256=1` when startup-time checksum verification is
+worth reading the full 1.6--1.7 GB artifact. Size and shape checks are always
+enabled.
+
 Decoder `torch.compile` remains disabled: on this RTX 5090 test system it added
 about 40 seconds of startup/first-shape compilation and then measured 118 ms
 per frame versus about 89 ms without it. The fixed single-person path instead
@@ -80,11 +98,32 @@ uses explicit, shape-keyed CUDA Graphs for the initial body/hand decoders and
 keypoint refinement, including temporal batches. Capture is absorbed by the
 four default warmup calls; unsupported or changed shapes use eager execution.
 
-The process reports capture rate, publication rate, inference or pose-stage
+The process reports capture rate, publication rate, detector and pose-stage
 time, dropped stale frames, and capture-to-publication latency every two
-seconds. With detector prefetch, the final JSON also reports detector-stage
-p50/p95. Crossing 300 ms p95 emits a warning but does not fail the process. To
-benchmark without opening a publisher socket, add `--no-output`.
+seconds. Metrics split work into `detection_ms`, bounded waiting `queue_ms`, and
+`pose_ms`; `inference_ms` remains a compatibility alias for `pose_ms`. Crossing
+300 ms p95 emits a warning but does not fail the process. To benchmark without
+opening a publisher socket, add `--no-output`. `--metrics-json PATH` writes the
+final configuration, metrics, source shape, and exact YOLO/backbone identities
+as strict JSON.
+
+For repeatable matrices, use the benchmark driver. It launches a fresh process
+per configuration so CUDA Graph and model state cannot leak between runs:
+
+```bash
+python benchmark_skeleton_teleop.py \
+  --source recording.avi \
+  --intrinsics camera.json \
+  --image-sizes 384,448,512 \
+  --batch-sizes 1,2,3,4 \
+  --detection-modes inline,prefetch \
+  --profiles balanced \
+  --output benchmark_results.json
+```
+
+Use paced playback for camera-like throughput and latency. Unpaced file input
+intentionally exercises the latest-frame dropping policy and is not an
+isolated per-frame latency benchmark.
 
 For a file or RTSP URL, pass it as `--source`. File playback is paced using the
 recorded frame rate by default; `--no-realtime-playback` processes it as fast as
@@ -121,10 +160,11 @@ parts. Positions are meters in OpenCV camera coordinates: +x right, +y down,
 +z forward. Quaternions use `xyzw` order. Global quaternions map each native
 MHR joint frame into the OpenCV camera frame; local quaternions are relative to
 the published parent. `joint_names`, `joint_parents`, the root index,
-source/capture/publication timestamps, tracking confidence, and latency are in
-the JSON metadata. Local rotations and the exact native parent hierarchy are
-the normal inputs for robot retargeting; subtract the root position if the
-controller needs root-relative positions.
+source/capture/publication timestamps, tracking confidence,
+detection/queue/pose timings, and latency are in the JSON metadata. Local
+rotations and the exact native parent hierarchy are the normal inputs for robot
+retargeting; subtract the root position if the controller needs root-relative
+positions.
 
 The wrapper deliberately rejects frames containing zero or multiple people
 instead of allowing identity switches. A robot consumer must implement a
@@ -155,7 +195,7 @@ iterations, a controlled six-second, 179-frame/30-FPS run measured:
 | --- | ---: |
 | Capture rate | 29.56 FPS |
 | Published skeleton rate | 15.69 FPS |
-| Inference p50 / p95 | 61.09 / 64.21 ms |
+| Estimator (inline detection + pose) p50 / p95 | 61.09 / 64.21 ms |
 | Capture-to-publish p50 / p95 / p99 | 74.80 / 95.85 / 99.73 ms |
 | Captured / published / overwritten | 179 / 95 / 84 frames |
 
@@ -198,25 +238,50 @@ batch-3 call from 141.80 to 126.76 ms mean and increased frame-equivalent
 throughput from 21.16 to 23.67 FPS (+11.9%). Graph/eager batch-3 results differed
 by 0.00073 mm mean joint position and 0.0073 degrees mean joint rotation.
 
-## 448-pixel speed/accuracy tradeoff
+## Resolution speed/accuracy tradeoff
 
-The dedicated 448 TensorRT engine is a real 448x448 engine with a 28x28 feature
-map, not a 512 engine fed resized data. Fifteen steady runs on the repository
-example measured:
+Each engine is built at its stated resolution; lower-resolution runs are not a
+512 engine fed a differently sized tensor. Fifteen steady single-frame runs on
+the repository example measured:
 
-| Backbone path | End-to-end p50 / p95 |
-| --- | ---: |
-| 512 TensorRT | 61.05 / 64.56 ms |
-| 448 TensorRT | 55.83 / 57.44 ms |
-| 448 PyTorch | 73.90 / 76.57 ms |
+| Resolution | Mean / p95 estimator time | Single-frame rate | Speedup vs 512 |
+| ---: | ---: | ---: | ---: |
+| 512 | 60.80 / 63.17 ms | 16.45 FPS | reference |
+| 448 | 55.74 / 58.10 ms | 17.94 FPS | 9.1% |
+| 384 | 48.11 / 51.35 ms | 20.79 FPS | 26.4% |
 
 At the same 448 resolution, TensorRT versus PyTorch differed by 0.287 mm mean
 joint position and 0.104 degrees mean joint rotation, showing that engine
-conversion itself is faithful. Resolution reduction was the material tradeoff:
-448 versus 512 TensorRT differed by 19.88 mm mean joint position, 5.81 degrees
-mean joint rotation, and 4.42 pixels mean after projection on this example.
-Consequently 512 remains the default; 448 is an opt-in throughput compromise,
-not a drop-in accuracy-equivalent profile.
+conversion itself is faithful. Resolution reduction is the material tradeoff.
+For the 65-joint teleop subset, relative to 512 on this one image:
+
+| Resolution | Mean camera-space position | Mean global rotation | Root translation |
+| ---: | ---: | ---: | ---: |
+| 448 | 19.77 mm | 7.27 degrees | 6.73 mm |
+| 384 | 41.89 mm | 14.81 degrees | 16.15 mm |
+
+At 448, root-relative body and finger positions differed by 9.50 and 27.68 mm;
+at 384 they differed by 18.55 and 45.52 mm. Fingers and wrists, especially the
+left pinky/ring chains on this image, drive most of the lower-resolution error.
+These are reference-output deltas, not ground-truth accuracy measurements.
+Consequently 512 remains the fidelity default, 448 is a moderate compromise,
+and 384 is a throughput-oriented option.
+
+A tested 416 engine was deliberately rejected. It was fast (49.57 ms median),
+but both PyTorch and TensorRT shifted the root by about 1.04 m versus 512 because
+416 produces a 26x26 feature grid. TensorRT still matched PyTorch within 0.279
+mm position and 0.075 degrees rotation, proving this was a full-model spatial
+compatibility issue rather than engine conversion. The multiple-of-64 guard
+prevents this silent failure.
+
+In a paced 20-second, 599-frame replay, useful operating points were:
+
+| Configuration | Published rate | p95 latency | Overwritten |
+| --- | ---: | ---: | ---: |
+| 512, batch 4, inline | 23.10 FPS | 297.86 ms | 133 |
+| 448, batch 4, inline | 26.67 FPS | 272.56 ms | 61 |
+| 384, batch 4, inline | 29.77 FPS | 228.60 ms | 0 |
+| 384, batch 3, prefetch | 29.82 FPS | 166.68 ms | 0 |
 
 Decoder FP16 and BF16 were also rejected. In a round-robin isolated test, FP32
 averaged 98.56 ms, FP16 103.26 ms, and BF16 104.00 ms. FP16 introduced 1.00 mm
@@ -234,9 +299,10 @@ refinement, and skeletal output. Every frame must contain exactly one detected
 person; otherwise that batch is rejected for identity safety.
 
 On the same RTX 5090, a six-second, 179-frame, paced 30 FPS replay measured the
-complete capture/queue/inference/output path with inline detection:
+complete path with inline detection. These historical rows predate the split
+stage fields, so `Estimator` includes both detection and pose:
 
-| Temporal batch | Published rate | Inference p50 / p95 | Latency p50 / p95 | Result |
+| Temporal batch | Published rate | Estimator p50 / p95 | Latency p50 / p95 | Result |
 | ---: | ---: | ---: | ---: | --- |
 | 1 | 15.69 FPS | 61.09 / 64.21 ms | 74.80 / 95.85 ms | Lowest latency; default |
 | 2 | 19.83 FPS | 96.46 / 98.11 ms | 131.67 / 148.69 ms | Strong latency/throughput middle point |
@@ -270,3 +336,19 @@ than one flexible 3-to-12 profile, while storing all exact profiles in one
 roughly 1.6 GB engine. Choose the point on the measured throughput/latency curve
 that fits the robot controller, and leave headroom for transport, retargeting,
 and robot-side control.
+
+## Current performance profile
+
+Synchronized stage timing for a steady 384, batch-3 balanced pose call measured
+about 29.8 ms in the DINOv3 TensorRT backbone, 22.1 ms in the body/hand
+decoders, and 15.0 ms in hand/body fusion. Roughly 10.8 ms of that fusion stage
+is the established keypoint-prompt refinement; the `fast` profile skips it but
+can lose person/pose alignment, so `balanced` keeps it.
+
+GPU telemetry during a steady 512, batch-4 run showed about 80% coarse GPU
+utilization but only 57.5% SM activity, 16.9% SM occupancy, 28.3% tensor-core
+activity, and 18.8% DRAM activity. The workload is limited by small kernels and
+stage boundaries rather than one fully saturated compute or memory kernel.
+Running the body and hand decoders on separate CUDA streams was tested and
+rejected: it removed the combined CUDA-Graph advantage and worsened pose p50
+from 77.22 to 83.80 ms (+8.5%) with no throughput gain.

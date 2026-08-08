@@ -45,6 +45,11 @@ import time
 import torch
 import torch.nn as nn
 
+from sam_3d_body.utils.tensorrt_manifest import (
+    create_engine_manifest,
+    manifest_path,
+)
+
 # Add parent directory to path
 parent_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, parent_dir)
@@ -56,15 +61,14 @@ TRT_OUTPUT_DIR = os.path.join(CHECKPOINT_DIR, "backbone_trt")
 ONNX_PATH = os.path.join(TRT_OUTPUT_DIR, "backbone_dinov3.onnx")
 TRT_PATH_BF16 = os.path.join(TRT_OUTPUT_DIR, "backbone_dinov3_bf16.engine")
 TRT_PATH_FP16 = os.path.join(TRT_OUTPUT_DIR, "backbone_dinov3_fp16.engine")
-TRT_PATH_BATCHED = os.path.join(
-    TRT_OUTPUT_DIR, "backbone_dinov3_batched_fp16.engine"
-)
+TRT_PATH_BATCHED = os.path.join(TRT_OUTPUT_DIR, "backbone_dinov3_batched_fp16.engine")
 TRT_PATH = TRT_PATH_FP16  # Default to FP16 for better TensorRT optimization
 
 # Model config
 IMAGE_SIZE = (512, 512)  # H, W
 EMBED_DIM = 1280  # dinov3_vith16plus
 PATCH_SIZE = 16
+MODEL_IMAGE_SIZE_ALIGNMENT = 4 * PATCH_SIZE
 OUTPUT_SIZE = (32, 32)  # 512 / 16 = 32
 
 
@@ -73,8 +77,11 @@ def configure_image_size(image_size):
     global IMAGE_SIZE, OUTPUT_SIZE, ONNX_PATH, TRT_PATH_BF16, TRT_PATH_FP16
     global TRT_PATH_BATCHED, TRT_PATH
 
-    if image_size <= 0 or image_size % PATCH_SIZE:
-        raise ValueError(f"image size must be a positive multiple of {PATCH_SIZE}")
+    if image_size <= 0 or image_size % MODEL_IMAGE_SIZE_ALIGNMENT:
+        raise ValueError(
+            "image size must be a positive multiple of "
+            f"{MODEL_IMAGE_SIZE_ALIGNMENT} for the full pose decoder"
+        )
 
     suffix = "" if image_size == 512 else f"_{image_size}"
     IMAGE_SIZE = (image_size, image_size)
@@ -291,9 +298,26 @@ def step2_convert_tensorrt(batch_sizes=[1, 2, 4], fixed_batch_profiles=None):
 
     with open(output_path, "wb") as f:
         f.write(engine)
+    del engine
 
     print(f"  [SUCCESS] Saved to: {output_path}")
     print(f"  File size: {os.path.getsize(output_path) / 1024 / 1024:.1f} MB")
+    create_engine_manifest(
+        output_path,
+        build={
+            "precision": "fp16",
+            "image_size": list(IMAGE_SIZE),
+            "output_size": list(OUTPUT_SIZE),
+            "embed_dim": EMBED_DIM,
+            "patch_size": PATCH_SIZE,
+            "onnx_file": os.path.basename(ONNX_PATH),
+            "batch_sizes": list(batch_sizes),
+            "fixed_batch_profiles": (
+                list(fixed_batch_profiles) if fixed_batch_profiles else None
+            ),
+        },
+    )
+    print(f"  Manifest: {manifest_path(output_path)}")
     return True
 
 
@@ -438,11 +462,19 @@ def main():
         "--image-size",
         type=int,
         default=512,
-        help="Fixed square input size; must be divisible by 16 (default: 512)",
+        help="Fixed square input size; must be divisible by 64 (default: 512)",
+    )
+    parser.add_argument(
+        "--write-manifest",
+        metavar="ENGINE",
+        help="Inspect an existing TensorRT engine and write ENGINE.json",
     )
 
     args = parser.parse_args()
-    configure_image_size(args.image_size)
+    try:
+        configure_image_size(args.image_size)
+    except ValueError as error:
+        parser.error(str(error))
 
     batch_sizes = [int(x) for x in args.batch_sizes.split(",")]
     fixed_batch_profiles = (
@@ -458,7 +490,16 @@ def main():
         args.convert_trt = True
         args.benchmark = True
 
-    if not any([args.export_onnx, args.convert_trt, args.benchmark]):
+    if args.write_manifest:
+        create_engine_manifest(
+            args.write_manifest,
+            build={"provenance": "inspected_existing_engine"},
+        )
+        print(f"Manifest: {manifest_path(args.write_manifest)}")
+
+    if not any(
+        [args.export_onnx, args.convert_trt, args.benchmark, args.write_manifest]
+    ):
         parser.print_help()
         return
 

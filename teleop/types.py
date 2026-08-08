@@ -38,6 +38,9 @@ class SkeletonFrame:
     joint_confidence: np.ndarray
     tracking_confidence: float
     inference_ms: float
+    detection_ms: float | None = None
+    queue_ms: float | None = None
+    pose_ms: float | None = None
     coordinate_frame: str = "camera_opencv"
     tracking_state: str = "TRACKING"
 
@@ -65,7 +68,11 @@ class SkeletonFrame:
             "root_index": self.root_index,
             "tracking_confidence": self.tracking_confidence,
             "tracking_state": self.tracking_state,
+            # inference_ms is retained as a compatibility alias for pose_ms.
             "inference_ms": self.inference_ms,
+            "detection_ms": self.detection_ms,
+            "queue_ms": self.queue_ms,
+            "pose_ms": self.pose_ms,
             "latency_ms": self.latency_ms,
             "payload_dtype": "float32",
             "payloads": [
