@@ -19,7 +19,108 @@ from teleop.publishers import (
     encode_skeleton_message,
 )
 from teleop.skeleton import MHRSkeletonAdapter
+from teleop.tracking import PersonTargetTracker
 from teleop.types import VideoFrame
+
+
+def _person_keypoints(box):
+    center_x = (box[0] + box[2]) * 0.5
+    center_y = (box[1] + box[3]) * 0.5
+    keypoints = np.zeros((17, 3), dtype=np.float32)
+    keypoints[:, 0] = center_x + np.linspace(-4.0, 4.0, 17)
+    keypoints[:, 1] = center_y + np.linspace(-8.0, 8.0, 17)
+    keypoints[:, 2] = 1.0
+    return keypoints
+
+
+def _detections(boxes, scores=None):
+    boxes = np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
+    return {
+        "boxes": boxes,
+        "keypoints": np.asarray(
+            [_person_keypoints(box) for box in boxes], dtype=np.float32
+        ).reshape(len(boxes), 17, 3),
+        "scores": (
+            np.ones(len(boxes), dtype=np.float32)
+            if scores is None
+            else np.asarray(scores, dtype=np.float32)
+        ),
+    }
+
+
+def _colored_people_image(boxes_and_colors, shape=(120, 240, 3)):
+    image = np.zeros(shape, dtype=np.uint8)
+    for box, color in boxes_and_colors:
+        x1, y1, x2, y2 = np.asarray(box, dtype=np.int32)
+        image[y1:y2, x1:x2] = color
+    return image
+
+
+def test_target_tracker_keeps_identity_through_a_crossing():
+    tracker = PersonTargetTracker(initial_strategy="center")
+    red = (255, 0, 0)
+    blue = (0, 0, 255)
+
+    first_boxes = [[80, 10, 120, 110], [160, 10, 200, 110]]
+    first = tracker.update(
+        _detections(first_boxes),
+        _colored_people_image(zip(first_boxes, (red, blue))),
+        0,
+    )
+    assert first.state == "ACQUIRED"
+    assert first.candidate_index == 0
+
+    second_boxes = [[100, 10, 140, 110], [160, 10, 200, 110]]
+    second = tracker.update(
+        _detections(second_boxes),
+        _colored_people_image(zip(second_boxes, (red, blue))),
+        100_000_000,
+    )
+    assert second.candidate_index == 0
+
+    # Detection order changes while geometry becomes similar. Appearance and
+    # motion must keep the red target instead of taking the first candidate.
+    crossing_boxes = [[90, 10, 130, 110], [120, 10, 160, 110]]
+    crossing = tracker.update(
+        _detections(crossing_boxes),
+        _colored_people_image(zip(crossing_boxes, (blue, red))),
+        200_000_000,
+    )
+    assert crossing.state == "TRACKING"
+    assert crossing.candidate_index == 1
+    assert crossing.track_id == first.track_id
+    assert crossing.detection_result["boxes"].shape == (1, 4)
+
+
+def test_target_tracker_rejects_ambiguity_and_never_switches_after_loss():
+    tracker = PersonTargetTracker(max_gap_ms=750.0)
+    image = np.zeros((100, 100, 3), dtype=np.uint8)
+    initial = tracker.update(_detections([[30, 10, 70, 90]]), image, 0)
+    assert initial.track_id == 1
+
+    ambiguous = tracker.update(
+        _detections([[30, 10, 70, 90], [30, 10, 70, 90]]),
+        image,
+        100_000_000,
+    )
+    assert ambiguous.state == "AMBIGUOUS"
+    assert ambiguous.detection_result is None
+
+    occluded = tracker.update(_detections([]), image, 500_000_000)
+    assert occluded.state == "OCCLUDED"
+    lost = tracker.update(_detections([]), image, 800_000_000)
+    assert lost.state == "LOST"
+    assert lost.reason == "lost_timeout"
+
+    replacement = tracker.update(_detections([[10, 10, 40, 90]]), image, 900_000_000)
+    assert replacement.state == "LOST"
+    assert replacement.detection_result is None
+    assert replacement.track_id == initial.track_id
+
+    tracker.reset()
+    reacquired = tracker.update(_detections([[10, 10, 40, 90]]), image, 1_000_000_000)
+    assert reacquired.state == "ACQUIRED"
+    assert reacquired.track_id == 2
 
 
 def test_adapter_selects_joints_and_builds_local_rotations():
@@ -158,6 +259,8 @@ def test_binary_protocol_round_trip():
     assert decoded["metadata"]["inference_ms"] == 4.0
     assert decoded["metadata"]["pose_ms"] == 4.0
     assert decoded["metadata"]["detection_ms"] is None
+    assert decoded["metadata"]["track_id"] is None
+    assert decoded["metadata"]["association_confidence"] is None
     np.testing.assert_array_equal(decoded["joint_positions"], positions)
     np.testing.assert_array_equal(decoded["joint_confidence"], [0.75, 0.75])
 
@@ -221,6 +324,12 @@ class _FakePrefetchEstimator(_FakeBatchEstimator):
         assert detection_results is not None
         self.used_detections += len(detection_results)
         return [self.process_one_image()[0] for _ in images]
+
+
+class _FakeMultiPersonEstimator(_FakePrefetchEstimator):
+    def detect_one_image(self, _image, **_kwargs):
+        self.detected += 1
+        return _detections([[0, 0, 3, 4], [3, 0, 4, 4]], scores=[0.95, 0.20])
 
 
 def test_pipeline_drains_latest_frame_and_closes_source():
@@ -327,3 +436,34 @@ def test_detection_prefetch_requires_single_person_safety():
             strict_single_person=False,
             prefetch_detections=True,
         )
+
+
+@pytest.mark.parametrize("prefetch_detections", (False, True))
+@pytest.mark.parametrize("temporal_batch_size", (1, 2))
+def test_pipeline_tracks_one_consistent_target_in_multi_person_frames(
+    prefetch_detections, temporal_batch_size
+):
+    source = _FakeSource(4)
+    received = []
+    estimator = _FakeMultiPersonEstimator()
+    pipeline = SkeletonTeleopPipeline(
+        estimator=estimator,
+        source=source,
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        publisher=CallbackPublisher(received.append),
+        joint_set="all",
+        realtime_playback=True,
+        prefetch_detections=prefetch_detections,
+        temporal_batch_size=temporal_batch_size,
+        person_selection="track",
+        target_init_strategy="confidence",
+    )
+    pipeline.run()
+
+    assert received
+    assert all(frame.track_id == 1 for frame in received)
+    assert all(frame.association_confidence is not None for frame in received)
+    assert all(frame.tracking_state in ("ACQUIRED", "TRACKING") for frame in received)
+    assert estimator.used_detections == len(received)
+    stats = pipeline.metrics.snapshot()
+    assert stats["multi_person"] >= len(received)

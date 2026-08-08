@@ -107,6 +107,9 @@ For a headless, skeletal-only camera stream intended for robot retargeting, use
 pipeline and does not render a mesh or open a window. Setup, packet format,
 benchmarks, and receiver examples are in
 [`docs/skeleton_teleop.md`](docs/skeleton_teleop.md).
+The wrapper defaults to strict single-person input and also offers an opt-in
+multi-person target lock (`--person-selection track`) that rejects ambiguous
+identity changes and requires an explicit reset after target loss.
 
 ### TensorRT Acceleration (Optional)
 

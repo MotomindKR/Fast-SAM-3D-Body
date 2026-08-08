@@ -11,9 +11,11 @@ import numpy as np
 import torch
 
 from .filtering import CausalSkeletonFilter
+from .gpu_coordination import CUDA_GRAPH_CAPTURE_LOCK
 from .metrics import PipelineMetrics
 from .publishers import SkeletonPublisher
 from .skeleton import MHRSkeletonAdapter
+from .tracking import PersonTargetTracker, TargetSelection
 from .types import SkeletonFrame, VideoFrame
 
 
@@ -30,9 +32,10 @@ class FrameSource(Protocol):
 class _DetectedFrame:
     video_frame: VideoFrame
     image_rgb: np.ndarray
-    detection_result: dict
+    detection_result: dict[str, object]
     detection_start_ns: int
     detection_end_ns: int
+    target_selection: TargetSelection | None = None
 
 
 class _LatestFrameSlot:
@@ -137,6 +140,11 @@ class SkeletonTeleopPipeline:
         strict_single_person: bool = True,
         temporal_batch_size: int = 1,
         prefetch_detections: bool = False,
+        person_selection: str = "strict",
+        target_init_strategy: str = "center",
+        target_max_gap_ms: float = 750.0,
+        target_max_association_cost: float = 0.65,
+        target_min_association_margin: float = 0.08,
     ):
         self.estimator = estimator
         self.source = source
@@ -163,12 +171,35 @@ class SkeletonTeleopPipeline:
             raise ValueError("Temporal batching requires strict single-person mode")
         if prefetch_detections and not strict_single_person:
             raise ValueError("Detection prefetch requires strict single-person mode")
+        if person_selection not in ("strict", "track"):
+            raise ValueError("person_selection must be strict or track")
+        if person_selection == "track" and not strict_single_person:
+            raise ValueError("Target tracking requires strict single-person pose mode")
         if temporal_batch_size > 1 and not hasattr(estimator, "process_image_batch"):
             raise TypeError("Estimator does not support temporal image batches")
         if prefetch_detections and not hasattr(estimator, "detect_one_image"):
             raise TypeError("Estimator does not support precomputed detections")
+        if person_selection == "track" and not hasattr(estimator, "detect_one_image"):
+            raise TypeError("Estimator does not support target-tracking detections")
+        if person_selection == "track" and not hasattr(
+            estimator, "process_image_batch"
+        ):
+            raise TypeError("Estimator does not support preselected detections")
         self.temporal_batch_size = temporal_batch_size
         self.prefetch_detections = prefetch_detections
+        self.person_selection = person_selection
+        self.target_tracker = (
+            PersonTargetTracker(
+                initial_strategy=target_init_strategy,
+                max_gap_ms=target_max_gap_ms,
+                max_association_cost=target_max_association_cost,
+                min_association_margin=target_min_association_margin,
+            )
+            if person_selection == "track"
+            else None
+        )
+        self._target_control_lock = threading.RLock()
+        self._last_filter_track_id: int | None = None
 
         self.metrics = PipelineMetrics()
         self._slot = (
@@ -196,11 +227,81 @@ class SkeletonTeleopPipeline:
     def is_running(self) -> bool:
         return self._running.is_set()
 
+    def _select_detection(
+        self,
+        detection_result: dict[str, object],
+        image_rgb: np.ndarray,
+        timestamp_ns: int,
+        *,
+        record_metrics: bool = True,
+    ) -> tuple[dict[str, object] | None, TargetSelection | None]:
+        detection_count = len(detection_result.get("boxes", ()))
+        if record_metrics:
+            if detection_count == 0:
+                self.metrics.increment("no_person")
+            elif detection_count > 1:
+                # In target-tracking mode this is an observation, not a
+                # rejection: exactly one selected detection still reaches pose.
+                self.metrics.increment("multi_person")
+
+        if self.target_tracker is None:
+            return (detection_result, None) if detection_count == 1 else (None, None)
+
+        with self._target_control_lock:
+            selection = self.target_tracker.update(
+                detection_result, image_rgb, timestamp_ns
+            )
+        if record_metrics:
+            if selection.state == "ACQUIRED":
+                self.metrics.increment("target_acquired")
+            elif selection.state == "REACQUIRED":
+                self.metrics.increment("target_reacquired")
+            elif selection.state == "OCCLUDED":
+                self.metrics.increment("target_occluded")
+            elif selection.state == "AMBIGUOUS":
+                self.metrics.increment("target_ambiguous")
+            if selection.reason == "lost_timeout":
+                self.metrics.increment("target_lost")
+        return selection.detection_result, selection
+
+    def reset_target(self) -> None:
+        """Explicitly release a target lock and permit a new acquisition."""
+
+        if self.target_tracker is None:
+            raise RuntimeError("Target tracking is not enabled")
+        with self._target_control_lock:
+            self.target_tracker.reset()
+            self.filter.reset()
+            self._last_filter_track_id = None
+
     def warmup(self, image_bgr: np.ndarray, iterations: int = 2) -> bool:
         image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
         outputs = []
         for _ in range(max(iterations, 0)):
-            if self.temporal_batch_size == 1:
+            if self.target_tracker is not None:
+                detection_result = self.estimator.detect_one_image(
+                    image_rgb, bbox_thr=self.bbox_threshold
+                )
+                selected_detection, _ = self._select_detection(
+                    detection_result,
+                    image_rgb,
+                    time.perf_counter_ns(),
+                    record_metrics=False,
+                )
+                if selected_detection is None:
+                    outputs = []
+                    continue
+                images = np.repeat(image_rgb[None], self.temporal_batch_size, axis=0)
+                outputs = self.estimator.process_image_batch(
+                    images,
+                    detection_results=[
+                        selected_detection for _ in range(self.temporal_batch_size)
+                    ],
+                    cam_int=self.camera_intrinsics,
+                    bbox_thr=self.bbox_threshold,
+                    hand_box_source=self.hand_box_source,
+                )
+            elif self.temporal_batch_size == 1:
                 outputs = self.estimator.process_one_image(
                     image_rgb,
                     cam_int=self.camera_intrinsics,
@@ -280,31 +381,34 @@ class SkeletonTeleopPipeline:
 
                 image_rgb = cv2.cvtColor(video_frame.image_bgr, cv2.COLOR_BGR2RGB)
                 detection_start_ns = time.perf_counter_ns()
-                if self._detection_stream is None:
-                    detection_result = self.estimator.detect_one_image(
-                        image_rgb, bbox_thr=self.bbox_threshold
-                    )
-                else:
-                    with torch.cuda.stream(self._detection_stream):
+                with CUDA_GRAPH_CAPTURE_LOCK:
+                    if self._detection_stream is None:
                         detection_result = self.estimator.detect_one_image(
                             image_rgb, bbox_thr=self.bbox_threshold
                         )
+                    else:
+                        with torch.cuda.stream(self._detection_stream):
+                            detection_result = self.estimator.detect_one_image(
+                                image_rgb, bbox_thr=self.bbox_threshold
+                            )
                 detection_end_ns = time.perf_counter_ns()
                 detection_ms = (detection_end_ns - detection_start_ns) / 1e6
                 self.metrics.record_detection(detection_ms)
 
-                detection_count = len(detection_result.get("boxes", ()))
-                if detection_count != 1:
-                    self.metrics.increment(
-                        "no_person" if detection_count == 0 else "multi_person"
-                    )
+                selected_detection, target_selection = self._select_detection(
+                    detection_result,
+                    image_rgb,
+                    video_frame.capture_monotonic_ns,
+                )
+                if selected_detection is None:
                     continue
                 detected_frame = _DetectedFrame(
                     video_frame=video_frame,
                     image_rgb=image_rgb,
-                    detection_result=detection_result,
+                    detection_result=selected_detection,
                     detection_start_ns=detection_start_ns,
                     detection_end_ns=detection_end_ns,
+                    target_selection=target_selection,
                 )
                 if self._slot.put(detected_frame):
                     self.metrics.increment("overwritten")
@@ -326,19 +430,68 @@ class SkeletonTeleopPipeline:
                 slot_items = (
                     [slot_output] if self.temporal_batch_size == 1 else slot_output
                 )
+                external_detection = (
+                    self.prefetch_detections or self.target_tracker is not None
+                )
+                detected_items: list[_DetectedFrame] = []
                 if self.prefetch_detections:
-                    video_frames = [item.video_frame for item in slot_items]
-                    images_rgb = [item.image_rgb for item in slot_items]
-                    detection_results = [item.detection_result for item in slot_items]
+                    detected_items = slot_items
+                    video_frames = [item.video_frame for item in detected_items]
+                    images_rgb = [item.image_rgb for item in detected_items]
+                elif self.target_tracker is not None:
+                    video_frames = slot_items
+                    images_rgb = [
+                        cv2.cvtColor(frame.image_bgr, cv2.COLOR_BGR2RGB)
+                        for frame in video_frames
+                    ]
+                    selection_failed = False
+                    for video_frame, image_rgb in zip(video_frames, images_rgb):
+                        detection_start_ns = time.perf_counter_ns()
+                        detection_result = self.estimator.detect_one_image(
+                            image_rgb, bbox_thr=self.bbox_threshold
+                        )
+                        detection_end_ns = time.perf_counter_ns()
+                        self.metrics.record_detection(
+                            (detection_end_ns - detection_start_ns) / 1e6
+                        )
+                        selected_detection, target_selection = self._select_detection(
+                            detection_result,
+                            image_rgb,
+                            video_frame.capture_monotonic_ns,
+                        )
+                        if selected_detection is None:
+                            selection_failed = True
+                            break
+                        detected_items.append(
+                            _DetectedFrame(
+                                video_frame=video_frame,
+                                image_rgb=image_rgb,
+                                detection_result=selected_detection,
+                                detection_start_ns=detection_start_ns,
+                                detection_end_ns=detection_end_ns,
+                                target_selection=target_selection,
+                            )
+                        )
+                    if selection_failed:
+                        continue
                 else:
                     video_frames = slot_items
                     images_rgb = [
                         cv2.cvtColor(frame.image_bgr, cv2.COLOR_BGR2RGB)
                         for frame in video_frames
                     ]
-                    detection_results = None
+                detection_results = (
+                    [item.detection_result for item in detected_items]
+                    if external_detection
+                    else None
+                )
+                target_selections = (
+                    [item.target_selection for item in detected_items]
+                    if external_detection
+                    else [None for _ in video_frames]
+                )
                 inference_start_ns = time.perf_counter_ns()
-                if self.prefetch_detections:
+                if external_detection:
                     outputs = self.estimator.process_image_batch(
                         np.stack(images_rgb, axis=0),
                         detection_results=detection_results,
@@ -364,12 +517,12 @@ class SkeletonTeleopPipeline:
                     )
                 inference_end_ns = time.perf_counter_ns()
                 inference_ms = (inference_end_ns - inference_start_ns) / 1e6
-                if self.prefetch_detections:
+                if external_detection:
                     pose_start_ns = inference_start_ns
                     pose_ms = inference_ms
                     detection_times_ms = [
                         (item.detection_end_ns - item.detection_start_ns) / 1e6
-                        for item in slot_items
+                        for item in detected_items
                     ]
                     queue_times_ms = [
                         (
@@ -381,7 +534,7 @@ class SkeletonTeleopPipeline:
                             + max(pose_start_ns - item.detection_end_ns, 0)
                         )
                         / 1e6
-                        for item in slot_items
+                        for item in detected_items
                     ]
                 else:
                     measured_detection_ms = tuple(
@@ -431,23 +584,26 @@ class SkeletonTeleopPipeline:
                     ]
 
                 if not outputs:
-                    detection_counts = getattr(
-                        self.estimator,
-                        "last_frame_detection_counts",
-                        (getattr(self.estimator, "last_detection_count", 0),),
-                    )
-                    for detection_count in detection_counts:
-                        if detection_count == 0:
-                            self.metrics.increment("no_person")
-                        elif detection_count > 1:
-                            self.metrics.increment("multi_person")
+                    if not external_detection:
+                        detection_counts = getattr(
+                            self.estimator,
+                            "last_frame_detection_counts",
+                            (getattr(self.estimator, "last_detection_count", 0),),
+                        )
+                        for detection_count in detection_counts:
+                            if detection_count == 0:
+                                self.metrics.increment("no_person")
+                            elif detection_count > 1:
+                                self.metrics.increment("multi_person")
                     continue
                 if len(outputs) != len(video_frames):
                     self.metrics.increment("multi_person")
                     raise RuntimeError(
                         f"Expected {len(video_frames)} skeletal outputs, got {len(outputs)}"
                     )
-                for index, (video_frame, raw) in enumerate(zip(video_frames, outputs)):
+                for index, (video_frame, raw, target_selection) in enumerate(
+                    zip(video_frames, outputs, target_selections)
+                ):
                     publish_ns = time.perf_counter_ns()
                     skeleton = self.adapter.convert(
                         raw,
@@ -460,11 +616,35 @@ class SkeletonTeleopPipeline:
                         queue_ms=queue_times_ms[index],
                         pose_ms=pose_ms,
                     )
-                    skeleton = self.filter.update(skeleton)
-                    skeleton = replace(
-                        skeleton, publish_monotonic_ns=time.perf_counter_ns()
-                    )
-                    published = self.publisher.publish(skeleton)
+                    with self._target_control_lock:
+                        if target_selection is not None:
+                            assert self.target_tracker is not None
+                            # A reset may happen while pose inference is in
+                            # flight. Never publish that stale target afterward.
+                            if (
+                                self.target_tracker.active_track_id
+                                != target_selection.track_id
+                                or self.target_tracker.state
+                                not in ("ACQUIRED", "TRACKING", "REACQUIRED")
+                            ):
+                                continue
+                            skeleton = replace(
+                                skeleton,
+                                tracking_state=target_selection.state,
+                                track_id=target_selection.track_id,
+                                association_confidence=(
+                                    target_selection.association_confidence
+                                ),
+                                target_age_frames=(target_selection.target_age_frames),
+                            )
+                            if self._last_filter_track_id != target_selection.track_id:
+                                self.filter.reset()
+                                self._last_filter_track_id = target_selection.track_id
+                        skeleton = self.filter.update(skeleton)
+                        skeleton = replace(
+                            skeleton, publish_monotonic_ns=time.perf_counter_ns()
+                        )
+                        published = self.publisher.publish(skeleton)
                     if not published:
                         self.metrics.increment("publisher_dropped")
                     self.metrics.record(
@@ -488,6 +668,13 @@ class SkeletonTeleopPipeline:
             raise RuntimeError("Pipeline instances cannot be restarted")
         self._started = True
         self.metrics.reset()
+        if (
+            self.target_tracker is not None
+            and self.target_tracker.active_track_id is not None
+        ):
+            # Warmup commonly acquires the initial target before the metrics
+            # window begins; expose that active acquisition in the run report.
+            self.metrics.increment("target_acquired")
         self._running.set()
         self._capture_thread = threading.Thread(
             target=self._capture_loop, name="skeleton-capture", daemon=True

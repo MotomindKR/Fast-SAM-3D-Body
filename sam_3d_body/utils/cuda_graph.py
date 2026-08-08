@@ -7,6 +7,8 @@ from typing import Any
 
 import torch
 
+from teleop.gpu_coordination import CUDA_GRAPH_CAPTURE_LOCK
+
 TensorInputs = Sequence[torch.Tensor]
 GraphCallable = Callable[[TensorInputs, Mapping[str, torch.Tensor]], Any]
 
@@ -47,18 +49,19 @@ class FixedShapeCudaGraph:
             key: _signature(batch[key]) for key in self._batch_keys
         }
 
-        current_stream = torch.cuda.current_stream(inputs[0].device)
-        warmup_stream = torch.cuda.Stream(device=inputs[0].device)
-        warmup_stream.wait_stream(current_stream)
-        with torch.cuda.stream(warmup_stream), torch.no_grad():
-            for _ in range(warmup_iterations):
-                function(self._static_inputs, self._static_batch)
-        current_stream.wait_stream(warmup_stream)
-        torch.cuda.synchronize(inputs[0].device)
+        with CUDA_GRAPH_CAPTURE_LOCK:
+            current_stream = torch.cuda.current_stream(inputs[0].device)
+            warmup_stream = torch.cuda.Stream(device=inputs[0].device)
+            warmup_stream.wait_stream(current_stream)
+            with torch.cuda.stream(warmup_stream), torch.no_grad():
+                for _ in range(warmup_iterations):
+                    function(self._static_inputs, self._static_batch)
+            current_stream.wait_stream(warmup_stream)
+            torch.cuda.synchronize(inputs[0].device)
 
-        self._graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self._graph), torch.no_grad():
-            self._outputs = function(self._static_inputs, self._static_batch)
+            self._graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._graph), torch.no_grad():
+                self._outputs = function(self._static_inputs, self._static_batch)
 
     def matches(self, inputs: TensorInputs, batch: Mapping[str, torch.Tensor]) -> bool:
         if len(inputs) != len(self._static_inputs):

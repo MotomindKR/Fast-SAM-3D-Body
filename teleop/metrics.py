@@ -26,6 +26,11 @@ class PipelineMetrics:
             self.published = 0
             self.no_person = 0
             self.multi_person = 0
+            self.target_acquired = 0
+            self.target_reacquired = 0
+            self.target_occluded = 0
+            self.target_ambiguous = 0
+            self.target_lost = 0
             self.publisher_dropped = 0
             self.detection_ms = deque(maxlen=self.history_size)
             self.queue_ms = deque(maxlen=self.history_size)
@@ -81,6 +86,11 @@ class PipelineMetrics:
                 "published": self.published,
                 "no_person": self.no_person,
                 "multi_person": self.multi_person,
+                "target_acquired": self.target_acquired,
+                "target_reacquired": self.target_reacquired,
+                "target_occluded": self.target_occluded,
+                "target_ambiguous": self.target_ambiguous,
+                "target_lost": self.target_lost,
                 "publisher_dropped": self.publisher_dropped,
                 "capture_fps": self.captured / elapsed_s,
                 "publish_fps": self.published / elapsed_s,

@@ -43,6 +43,9 @@ class SkeletonFrame:
     pose_ms: float | None = None
     coordinate_frame: str = "camera_opencv"
     tracking_state: str = "TRACKING"
+    track_id: int | None = None
+    association_confidence: float | None = None
+    target_age_frames: int | None = None
 
     @property
     def latency_ms(self) -> float:
@@ -68,6 +71,9 @@ class SkeletonFrame:
             "root_index": self.root_index,
             "tracking_confidence": self.tracking_confidence,
             "tracking_state": self.tracking_state,
+            "track_id": self.track_id,
+            "association_confidence": self.association_confidence,
+            "target_age_frames": self.target_age_frames,
             # inference_ms is retained as a compatibility alias for pose_ms.
             "inference_ms": self.inference_ms,
             "detection_ms": self.detection_ms,

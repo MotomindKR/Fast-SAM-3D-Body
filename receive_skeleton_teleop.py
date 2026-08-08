@@ -31,7 +31,12 @@ def main() -> None:
                 json.dumps(
                     {
                         "frame_id": metadata["frame_id"],
+                        "track_id": metadata.get("track_id"),
+                        "tracking_state": metadata.get("tracking_state"),
                         "tracking_confidence": metadata["tracking_confidence"],
+                        "association_confidence": metadata.get(
+                            "association_confidence"
+                        ),
                         "latency_ms": metadata["latency_ms"],
                         "root_translation": packet["root_translation"].tolist(),
                     },

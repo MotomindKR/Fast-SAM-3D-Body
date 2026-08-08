@@ -37,6 +37,33 @@ def image_size_argument(value: str) -> int:
     return image_size
 
 
+def positive_float_argument(value: str) -> float:
+    try:
+        result = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("value must be a number") from error
+    if not math.isfinite(result) or result <= 0.0:
+        raise argparse.ArgumentTypeError("value must be a positive finite number")
+    return result
+
+
+def association_cost_argument(value: str) -> float:
+    result = positive_float_argument(value)
+    if result > 1.0:
+        raise argparse.ArgumentTypeError("value must be in (0, 1]")
+    return result
+
+
+def association_margin_argument(value: str) -> float:
+    try:
+        result = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("value must be a number") from error
+    if not math.isfinite(result) or not 0.0 <= result <= 1.0:
+        raise argparse.ArgumentTypeError("value must be in [0, 1]")
+    return result
+
+
 def default_backbone_engine(image_size: int) -> str:
     if image_size == 512:
         return DEFAULT_BACKBONE_ENGINE
@@ -185,6 +212,39 @@ def build_parser() -> argparse.ArgumentParser:
             "(helps tested batches 1-3; can hurt a saturated batch-4 path)"
         ),
     )
+    parser.add_argument(
+        "--person-selection",
+        choices=("strict", "track"),
+        default="strict",
+        help=(
+            "Reject multi-person frames (strict), or lock one detector target "
+            "and conservatively associate it across frames (track)"
+        ),
+    )
+    parser.add_argument(
+        "--target-init",
+        choices=("center", "largest", "confidence"),
+        default="center",
+        help="Rule for the first target acquisition in tracking mode",
+    )
+    parser.add_argument(
+        "--target-max-gap-ms",
+        type=positive_float_argument,
+        default=750.0,
+        help="Maximum unmatched interval before terminal target loss",
+    )
+    parser.add_argument(
+        "--target-max-cost",
+        type=association_cost_argument,
+        default=0.65,
+        help="Maximum composite target-association cost in (0,1]",
+    )
+    parser.add_argument(
+        "--target-min-margin",
+        type=association_margin_argument,
+        default=0.08,
+        help="Minimum best-versus-second association margin in [0,1]",
+    )
     parser.add_argument("--joint-set", choices=("teleop", "all"), default="teleop")
     parser.add_argument("--bbox-threshold", type=float, default=0.5)
     parser.add_argument("--smoothing-ms", type=float, default=35.0)
@@ -241,6 +301,7 @@ def main() -> int:
         f"Loading profile={args.profile}, image={args.image_size}, "
         f"temporal_batch={args.temporal_batch_size}, source={args.source}, "
         f"detection={'prefetch' if args.nonblocking_detection else 'inline'}, "
+        f"person_selection={args.person_selection}, "
         f"output={'disabled' if args.no_output else args.address}",
         flush=True,
     )
@@ -277,16 +338,32 @@ def main() -> int:
         realtime_playback=not args.no_realtime_playback,
         temporal_batch_size=args.temporal_batch_size,
         prefetch_detections=args.nonblocking_detection,
+        person_selection=args.person_selection,
+        target_init_strategy=args.target_init,
+        target_max_gap_ms=args.target_max_gap_ms,
+        target_max_association_cost=args.target_max_cost,
+        target_min_association_margin=args.target_min_margin,
     )
 
     stop_requested = False
+    target_reset_requested = False
 
     def request_stop(_signum, _frame):
         nonlocal stop_requested
         stop_requested = True
 
+    def request_target_reset(_signum, _frame):
+        nonlocal target_reset_requested
+        target_reset_requested = True
+
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
+    if args.person_selection == "track" and hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, request_target_reset)
+        print(
+            f"Target lock enabled; reset/reacquire with: kill -USR1 {os.getpid()}",
+            flush=True,
+        )
 
     try:
         first_frame, _ = source.get_frame()
@@ -304,6 +381,12 @@ def main() -> int:
         pipeline.start()
         last_log = time.monotonic()
         while pipeline.is_running and not stop_requested:
+            if target_reset_requested:
+                pipeline.reset_target()
+                target_reset_requested = False
+                print(
+                    "Target lock reset; waiting for an unambiguous target", flush=True
+                )
             time.sleep(0.05)
             now = time.monotonic()
             if now - last_log >= args.stats_interval:
@@ -313,7 +396,8 @@ def main() -> int:
                     "detect/pose_p50={detect}/{pose}ms "
                     "latency_p50/p95={p50}/{p95}ms "
                     "overwritten={overwritten} no_person={no_person} "
-                    "multi_person={multi_person}".format(
+                    "multi_person={multi_person} target_ambiguous={target_ambiguous} "
+                    "target_lost={target_lost}".format(
                         capture_fps=stats["capture_fps"],
                         publish_fps=stats["publish_fps"],
                         detect=format_number(stats["detection_p50_ms"]),
@@ -323,6 +407,8 @@ def main() -> int:
                         overwritten=stats["overwritten"],
                         no_person=stats["no_person"],
                         multi_person=stats["multi_person"],
+                        target_ambiguous=stats["target_ambiguous"],
+                        target_lost=stats["target_lost"],
                     ),
                     flush=True,
                 )
@@ -372,6 +458,11 @@ def main() -> int:
                     "detection_mode": (
                         "prefetch" if args.nonblocking_detection else "inline"
                     ),
+                    "person_selection": args.person_selection,
+                    "target_init": args.target_init,
+                    "target_max_gap_ms": args.target_max_gap_ms,
+                    "target_max_cost": args.target_max_cost,
+                    "target_min_margin": args.target_min_margin,
                     "realtime_playback": not args.no_realtime_playback,
                     "yolo_engine": args.yolo_engine,
                     "yolo_identity": yolo_identity,

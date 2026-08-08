@@ -31,6 +31,35 @@ python run_skeleton_teleop.py \
   --intrinsics docs/camera_intrinsics.example.json
 ```
 
+The safe default rejects every frame that does not contain exactly one person.
+To keep controlling the same person when other people enter the camera view,
+enable detector-level target locking:
+
+```bash
+python run_skeleton_teleop.py \
+  --source 0 \
+  --intrinsics docs/camera_intrinsics.example.json \
+  --person-selection track \
+  --target-init center
+```
+
+At acquisition, `center` selects the person nearest the image center; `largest`
+and `confidence` are also available. If the two best initial candidates are too
+similar, no target is acquired. During tracking, a conservative association
+score combines predicted motion, bounding-box overlap and scale, visible 2D
+keypoints, and a small torso-color histogram. Only the selected one-person
+detection is passed to the existing pose model, so pose/TensorRT tensor shapes
+do not change.
+
+Ambiguous and occluded frames produce no packet. After the target has been
+unmatched for `--target-max-gap-ms` (750 ms by default), tracking enters a
+terminal `LOST` state and will not silently acquire another person. Explicitly
+reset and reacquire with `kill -USR1 PID`, or call `pipeline.reset_target()` for
+an in-process integration. A reset also clears the causal pose filter so states
+from two people cannot be blended. This is short-term visual association, not a
+biometric re-identification system; similar-looking people, long occlusions,
+or abrupt camera cuts should be treated as unsafe by the robot controller.
+
 The default `balanced` profile is the recommended teleoperation setting. It
 keeps keypoint-prompt refinement enabled because disabling it caused a large
 person/pose alignment regression in testing. Available profiles are:
@@ -160,17 +189,21 @@ parts. Positions are meters in OpenCV camera coordinates: +x right, +y down,
 +z forward. Quaternions use `xyzw` order. Global quaternions map each native
 MHR joint frame into the OpenCV camera frame; local quaternions are relative to
 the published parent. `joint_names`, `joint_parents`, the root index,
-source/capture/publication timestamps, tracking confidence,
+source/capture/publication timestamps, tracking confidence, optional target
+`track_id`, association confidence, target age, and target state,
 detection/queue/pose timings, and latency are in the JSON metadata. Local
 rotations and the exact native parent hierarchy are the normal inputs for robot
 retargeting; subtract the root position if the controller needs root-relative
-positions.
+positions. Track IDs are unique only within one pipeline process and change
+after every explicit target reset.
 
-The wrapper deliberately rejects frames containing zero or multiple people
-instead of allowing identity switches. A robot consumer must implement a
-watchdog and enter a safe hold/stop state if no fresh packet arrives for its
-chosen deadline (250 ms is a reasonable starting point). It should also reject
-low `tracking_confidence` or low confidence on joints required by the current
+In the default `strict` mode, the wrapper deliberately rejects frames containing
+zero or multiple people. In `track` mode it still gives the pose model exactly
+one person, but can select the locked person from multiple detections. A robot
+consumer must implement a watchdog and enter a safe hold/stop state if no fresh
+packet arrives for its chosen deadline (250 ms is a reasonable starting point).
+It should also reject low `tracking_confidence`, low
+`association_confidence`, or low confidence on joints required by the current
 motion. This vision wrapper does not replace robot-side joint-limit, collision,
 velocity, or emergency-stop checks.
 
@@ -185,6 +218,27 @@ single pose worker processes the preceding frame or batch. It never launches
 two concurrent pose-model calls. Every stage remains bounded, so none of these
 modes creates an accumulating backlog. Filtering is causal and timestamp-aware
 and adds no frame queue; set `--smoothing-ms 0` to disable it.
+
+Lazy decoder CUDA Graph creation is serialized against detector launches. This
+matters when changing hand visibility introduces a decoder shape that warmup did
+not cover; steady-state graph replay and detector prefetch remain concurrent.
+Without this short capture guard, a real two-person replay could make TensorRT
+work invalidate CUDA Graph capture.
+The first occurrence of an unseen decoder shape still pays its one-time graph
+warmup/capture cost and can be a latency outlier; robot-side freshness checks
+remain required even after startup warmup.
+
+Target association itself is small relative to inference. On a 1280x720
+synthetic frame it measured 0.301 ms median / 0.356 ms p95 for one candidate and
+0.866 / 1.017 ms for four candidates. In a six-second repeated-frame TensorRT
+run with detector prefetch, strict mode and target locking published 19.18 and
+19.30 FPS respectively; p95 latency was 97.65 and 97.98 ms. The difference is
+within normal run variance. A real-model two-person composite replay also
+confirmed that one selected detection reached pose on every published frame.
+At 384 pixels with batch 3 and detector prefetch, it published 87 of 89 captured
+frames at 29.22 FPS with 163.01 ms p95 latency (the final two frames could not
+form a complete batch). These checks validate execution and overhead, not
+identity accuracy on a tracking benchmark.
 
 On an RTX 5090 with driver 595.84 (the host reports CUDA 13.2), PyTorch 2.7.1
 cu128, TensorRT 10.16, the repository example person, fixed supplied
@@ -295,8 +349,10 @@ several *time-adjacent frames* is a different optimization: it raises aggregate
 throughput but waits for the batch to fill and delays the oldest frame. The
 batched estimator runs YOLO once per input frame, then batches the separate RGB
 images through GPU crop preparation, the DINOv3 backbone, body/hand decoders,
-refinement, and skeletal output. Every frame must contain exactly one detected
-person; otherwise that batch is rejected for identity safety.
+refinement, and skeletal output. In strict mode, every frame must contain
+exactly one detected person. Target-locking mode first selects one consistent
+detection per frame; if any frame in the batch is ambiguous or unmatched, that
+batch is rejected.
 
 On the same RTX 5090, a six-second, 179-frame, paced 30 FPS replay measured the
 complete path with inline detection. These historical rows predate the split

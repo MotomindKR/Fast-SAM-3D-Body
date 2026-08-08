@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from run_skeleton_teleop import (
+    build_parser,
     configure_profile,
     default_backbone_engine,
     default_batched_backbone_engine,
@@ -45,6 +46,28 @@ def test_profile_selects_engine_by_spatial_size(tmp_path, monkeypatch):
     assert environment["DECODER_CUDA_GRAPH"] == "1"
     assert environment["USE_TRT_BACKBONE"] == "0"
     assert "TRT_BACKBONE_PATH" not in environment
+
+
+def test_target_tracking_cli_defaults_and_validation():
+    parser = build_parser()
+    defaults = parser.parse_args(["--intrinsics", "camera.json"])
+    assert defaults.person_selection == "strict"
+    assert defaults.target_init == "center"
+
+    tracking = parser.parse_args(
+        [
+            "--intrinsics",
+            "camera.json",
+            "--person-selection",
+            "track",
+            "--target-max-gap-ms",
+            "500",
+        ]
+    )
+    assert tracking.person_selection == "track"
+    assert tracking.target_max_gap_ms == 500.0
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--intrinsics", "camera.json", "--target-max-cost", "1.1"])
 
 
 def test_tensorrt_profile_selection_prefers_exact_optimum():
