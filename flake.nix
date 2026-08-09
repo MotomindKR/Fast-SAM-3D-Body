@@ -25,6 +25,20 @@
           ];
         };
         compiler = pkgs.gcc13;
+        gst = pkgs.gst_all_1;
+        gstPlugins = [
+          # The package's default output is `bin`; coreelements lives in `out`.
+          gst.gstreamer.out
+          gst.gst-plugins-base
+          gst.gst-plugins-good
+          gst.gst-plugins-bad
+          gst.gst-plugins-ugly
+          gst.gst-libav
+        ];
+        gstPython = pkgs.python311.withPackages (pythonPackages: [
+          pythonPackages.pygobject3
+        ]);
+        gstPythonSitePackages = "${gstPython}/${pkgs.python311.sitePackages}";
         runtimeLibraries = [
           pkgs.stdenv.cc.cc.lib
           pkgs.glib
@@ -33,6 +47,23 @@
           pkgs.libx11
           pkgs.libxext
           pkgs.libxrender
+          # System libraries loaded by PySide6's bundled Wayland/XCB plugins.
+          # Listing both backends keeps the client portable across Linux
+          # desktop sessions without building Qt in the uv environment.
+          pkgs.dbus
+          pkgs.fontconfig
+          pkgs.freetype
+          pkgs.libxcb
+          pkgs.libxcb-util
+          pkgs.libxcb-cursor
+          pkgs.libxcb-image
+          pkgs.libxcb-keysyms
+          pkgs.libxcb-render-util
+          pkgs.libxcb-wm
+          pkgs.libxkbcommon
+          pkgs.wayland
+          pkgs.zlib
+          pkgs.zstd
           cuda.cuda_cudart
         ];
       in
@@ -45,6 +76,12 @@
             pkgs.ninja
             pkgs.pkg-config
             pkgs.uv
+            gst.gstreamer
+            gst.gst-plugins-base
+            gst.gst-plugins-good
+            gst.gst-plugins-bad
+            gst.gst-plugins-ugly
+            gst.gst-libav
             compiler
             cuda.cccl
             cuda.cuda_cudart
@@ -62,6 +99,9 @@
             export UV_PYTHON_INSTALL_DIR="$PWD/.uv-python"
             export PYOPENGL_PLATFORM=egl
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibraries}:''${LD_LIBRARY_PATH:-}"
+            export PYTHONPATH="${gstPythonSitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
+            export GST_PLUGIN_SYSTEM_PATH_1_0="${pkgs.lib.makeSearchPath "lib/gstreamer-1.0" gstPlugins}''${GST_PLUGIN_SYSTEM_PATH_1_0:+:$GST_PLUGIN_SYSTEM_PATH_1_0}"
+            export GI_TYPELIB_PATH="${pkgs.lib.makeSearchPath "lib/girepository-1.0" ([ pkgs.glib ] ++ gstPlugins)}''${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
 
             if [ -d /run/opengl-driver/lib ]; then
               export LD_LIBRARY_PATH="/run/opengl-driver/lib:$LD_LIBRARY_PATH"

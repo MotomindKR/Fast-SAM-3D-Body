@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fast-sam-3d-body"
-version = "0.2.0"
+version = "0.4.0"
 description = "Path-installable Fast SAM 3D Body skeletal teleoperation runtime."
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
@@ -15,6 +15,7 @@ dependencies = [
   "dill",
   "einops",
   "fvcore",
+  "grpcio>=1.83",
   "huggingface-hub",
   "hydra-colorlog",
   "hydra-core",
@@ -34,9 +35,17 @@ dependencies = [
   "optree",
   "pandas",
   "pillow",
+  "protobuf>=7.35.1,<8",
+  # pyrender 0.1.45 pins this version; it is also sufficient for the small
+  # pyqtgraph skeletal scene.
+  "PyOpenGL==3.1.0",
   "pycocotools",
+  "pydantic>=2.10",
+  "pyqtgraph>=0.13.7,<0.15",
   "pyrender",
+  "PySide6>=6.8,<7",
   "pyrootutils",
+  "pyyaml>=6",
   "pytorch-lightning",
   "rich",
   "roma",
@@ -60,6 +69,10 @@ dependencies = [
   "yacs",
 ]
 
+[project.scripts]
+fastsam3dbody-serve = "fastsam_service.cli:main"
+fastsam3dbody-client = "fastsam_client.cli:main"
+
 [project.optional-dependencies]
 legacy-zmq = ["pyzmq"]
 legacy-realsense = ["pyrealsense2"]
@@ -71,6 +84,7 @@ legacy-vitdet = [
 [dependency-groups]
 dev = [
   "black",
+  "grpcio-tools>=1.83",
   "pytest",
 ]
 
@@ -86,8 +100,11 @@ package = true
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["teleop*", "sam_3d_body*", "mocap*", "tools*"]
+include = ["fastsam_client*", "fastsam_service*", "teleop*", "sam_3d_body*", "mocap*", "tools*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+"fastsam_service.proto" = ["*.proto"]
 
 [tool.uv.extra-build-dependencies]
 chumpy = ["pip", "setuptools"]

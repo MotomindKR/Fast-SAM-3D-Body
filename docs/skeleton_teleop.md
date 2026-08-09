@@ -4,8 +4,9 @@ The core library accepts timestamped RGB NumPy matrices and produces the
 model's native skeletal state directly in-process. It does not own a camera or
 decoder, construct the final mesh, run the MHR-to-SMPL fitter, render, open a
 window, or provide a network transport. The CLI below is an OpenCV example
-adapter. The default is a 65-joint body-and-hands subset; `--joint-set all`
-returns all 127 native MHR joints.
+adapter. The separate [GStreamer/gRPC service](gstreamer_grpc_service.md) is a
+process wrapper around this same core. The default is a 65-joint body-and-hands
+subset; `--joint-set all` returns all 127 native MHR joints.
 
 ## Start a camera
 
@@ -164,9 +165,11 @@ isolated per-frame latency benchmark.
 For a file or RTSP URL, pass it as `--source`. File playback is paced using the
 recorded frame rate by default; `--no-realtime-playback` processes it as fast as
 possible. The uv OpenCV wheel in the supplied environment has FFmpeg but not
-GStreamer support. `--backend gstreamer` therefore requires replacing OpenCV
-with a GStreamer-enabled build. For low-latency network cameras, configure the
-camera/decoder to drop old frames as well; the wrapper can eliminate its own
+GStreamer support, so this legacy OpenCV CLI's `--backend gstreamer` would
+require a different OpenCV build. The standalone service avoids that
+requirement by using native GStreamer through prebuilt PyGObject and reserving
+OpenCV for calibrated remapping. For low-latency network cameras, configure the
+camera/decoder to drop old frames as well; either wrapper can eliminate its own
 inference backlog but cannot remove buffering inside the camera, network, or
 decoder.
 
