@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package fastsam.teleop.v1;
+
+import "google/protobuf/empty.proto";
+
+service SkeletonService {
+  rpc GetStreamInfo(google.protobuf.Empty) returns (StreamInfo);
+  rpc GetStatus(google.protobuf.Empty) returns (ServiceStatus);
+  rpc Subscribe(SubscribeRequest) returns (stream SkeletonFrame);
+  rpc ResetTarget(google.protobuf.Empty) returns (ResetTargetResponse);
+}
+
+message SubscribeRequest {}
+
+message CameraCalibration {
+  string model = 1;
+  uint32 input_width = 2;
+  uint32 input_height = 3;
+  repeated double raw_camera_matrix = 4 [packed = true];
+  repeated double distortion = 5 [packed = true];
+  uint32 output_width = 6;
+  uint32 output_height = 7;
+  repeated double rectified_camera_matrix = 8 [packed = true];
+  double balance = 9;
+}
+
+message StreamInfo {
+  uint32 schema_version = 1;
+  string stream_instance_id = 2;
+  string config_sha256 = 3;
+  repeated string joint_names = 4;
+  repeated sint32 joint_parents = 5 [packed = true];
+  uint32 root_index = 6;
+  string coordinate_frame = 7;
+  string quaternion_order = 8;
+  string global_quaternion_semantics = 9;
+  string local_quaternion_semantics = 10;
+  string position_units = 11;
+  string inference_profile = 12;
+  string joint_set = 13;
+  CameraCalibration camera = 14;
+}
+
+message SkeletonFrame {
+  uint64 frame_id = 1;
+  uint64 source_timestamp_ns = 2;
+  uint64 submit_monotonic_ns = 3;
+  uint64 output_monotonic_ns = 4;
+  repeated float root_translation = 5 [packed = true];
+  repeated float joint_positions = 6 [packed = true];
+  repeated float local_joint_quaternions = 7 [packed = true];
+  repeated float global_joint_quaternions = 8 [packed = true];
+  repeated float joint_confidence = 9 [packed = true];
+  float tracking_confidence = 10;
+  string tracking_state = 11;
+  optional uint64 track_id = 12;
+  optional float association_confidence = 13;
+  optional uint64 target_age_frames = 14;
+  optional float detection_ms = 15;
+  optional float queue_ms = 16;
+  optional float pose_ms = 17;
+  float pipeline_latency_ms = 18;
+  float rectification_ms = 19;
+}
+
+message ServiceStatus {
+  bool ready = 1;
+  bool source_running = 2;
+  bool inference_running = 3;
+  bool tracking_enabled = 4;
+  string tracking_state = 5;
+  uint64 latest_frame_id = 6;
+  uint64 latest_source_timestamp_ns = 7;
+  uint64 source_frames = 8;
+  uint64 submitted_frames = 9;
+  uint64 gstreamer_dropped_buffers = 10;
+  uint64 pipeline_overwritten_frames = 11;
+  uint64 inferred_frames = 12;
+  uint64 no_person_frames = 13;
+  uint64 multi_person_frames = 14;
+  double source_fps = 15;
+  double skeleton_fps = 16;
+  double rectification_p50_ms = 17;
+  double rectification_p95_ms = 18;
+  double detection_p95_ms = 19;
+  double queue_p95_ms = 20;
+  double pose_p95_ms = 21;
+  double pipeline_latency_p95_ms = 22;
+  string terminal_failure = 23;
+  uint64 grpc_delivery_drops = 24;
+  uint32 grpc_subscribers = 25;
+}
+
+message ResetTargetResponse {
+  bool reset = 1;
+  string message = 2;
+  uint64 output_cutoff_ns = 3;
+}

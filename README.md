@@ -116,6 +116,20 @@ The wrapper defaults to strict single-person input and also offers an opt-in
 multi-person target lock (`--person-selection track`) that rejects ambiguous
 identity changes and requires an explicit reset after target loss.
 
+For a standalone deployment process, `fastsam3dbody-serve` instead owns one
+user-configured GStreamer source, rectifies raw pinhole or fisheye frames using
+the supplied calibration, and streams skeletal-only results over gRPC. It uses
+prebuilt GStreamer/PyGObject packages from Nix and does not require an OpenCV
+rebuild. See [the GStreamer/gRPC service guide](docs/gstreamer_grpc_service.md)
+and [`examples/service.pinhole.yaml`](examples/service.pinhole.yaml).
+
+The companion `fastsam3dbody-client` process previews a camera, tees its raw
+view into a low-latency RTP/H.264 UDP sender, reconnects to the skeletal gRPC
+stream, and displays a mouse-rotatable 3D skeleton beside the video using
+PySide6 and OpenGL. See [the camera client guide](docs/camera_client.md),
+[`examples/client.camera.yaml`](examples/client.camera.yaml), and the matching
+[`examples/service.udp.pinhole.yaml`](examples/service.udp.pinhole.yaml).
+
 ### TensorRT Acceleration (Optional)
 
 ```bash
