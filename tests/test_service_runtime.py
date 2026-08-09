@@ -16,6 +16,7 @@ from fastsam_service.protocol import skeleton_frame_message
 from fastsam_service.proto import skeleton_pb2, skeleton_pb2_grpc
 from fastsam_service.rectification import CameraRectifier
 from fastsam_service.secrets import redact_secrets
+from fastsam_service.service import _publish_tracking
 from fastsam_service.state import ServiceState
 from teleop import SkeletonFrame
 
@@ -57,6 +58,45 @@ def test_rectifier_rejects_raw_shape_mismatch() -> None:
     rectifier = CameraRectifier(_camera())
     with pytest.raises(ValueError, match="raw RGB shape"):
         rectifier.rectify(np.zeros((60, 80, 3), dtype=np.uint8))
+
+
+def test_fisheye_rectifier_falls_back_from_off_canvas_projection(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    camera = CameraConfig.model_validate(
+        {
+            "model": "opencv_fisheye",
+            "input_width": 1280,
+            "input_height": 720,
+            "intrinsics": {
+                "fx": 605.587185313908,
+                "fy": 605.449475149597,
+                "cx": 600.141962667653,
+                "cy": 385.291914212951,
+            },
+            "distortion": [
+                -0.185157374031975,
+                0.0216610758499397,
+                -0.00589858171461719,
+                0.00155063969926106,
+            ],
+            "rectification": {
+                "output_width": 1280,
+                "output_height": 720,
+                "balance": 0.0,
+            },
+        }
+    )
+
+    with caplog.at_level("WARNING"):
+        rectifier = CameraRectifier(camera)
+
+    np.testing.assert_allclose(
+        rectifier.camera_matrix,
+        rectifier.raw_camera_matrix,
+        rtol=1e-6,
+    )
+    assert "unusable fisheye rectification matrix" in caplog.text
 
 
 def test_latest_broadcaster_drops_per_client_backlog() -> None:
@@ -133,6 +173,50 @@ def test_tracking_reset_rejects_already_computed_stale_output() -> None:
     )
 
 
+def test_lost_transition_clears_cached_pose_and_rejects_older_output() -> None:
+    state = ServiceState(tracking_enabled=True)
+    poses: LatestBroadcaster[skeleton_pb2.SkeletonFrame] = LatestBroadcaster(2)
+    events: LatestBroadcaster[skeleton_pb2.StreamEvent] = LatestBroadcaster(2)
+    pose_subscription = poses.subscribe()
+    event_subscription = events.subscribe()
+    pose = skeleton_pb2.SkeletonFrame(
+        frame_id=1,
+        source_timestamp_ns=100,
+        output_monotonic_ns=10,
+        tracking_state="TRACKING",
+        track_id=1,
+    )
+    poses.publish_nowait(pose)
+    events.publish_nowait(skeleton_pb2.StreamEvent(skeleton=pose))
+
+    _publish_tracking(
+        state,
+        poses,
+        events,
+        skeleton_pb2.TrackingStateEvent(
+            stream_instance_id="test",
+            source_timestamp_ns=200,
+            event_monotonic_ns=20,
+            state="LOST",
+            track_id=1,
+            reason="lost_timeout",
+        ),
+    )
+
+    assert pose_subscription.queue.empty()
+    tracking_event = event_subscription.queue.get_nowait()
+    assert tracking_event.tracking.state == "LOST"
+    assert not state.accept_output(
+        skeleton_pb2.SkeletonFrame(
+            frame_id=2,
+            source_timestamp_ns=199,
+            output_monotonic_ns=30,
+        )
+    )
+    assert poses.subscribe().queue.empty()
+    assert events.subscribe().queue.get_nowait().tracking.reason == "lost_timeout"
+
+
 def test_pipeline_credentials_are_redacted_from_errors() -> None:
     message = redact_secrets(
         "rtsp://camera-user:camera-pass@example.test/live?token=abc password=hunter2"
@@ -150,12 +234,16 @@ def test_grpc_server_exposes_info_status_and_latest_stream() -> None:
         broadcaster: LatestBroadcaster[skeleton_pb2.SkeletonFrame] = LatestBroadcaster(
             max_subscribers=2
         )
+        event_broadcaster: LatestBroadcaster[skeleton_pb2.StreamEvent] = (
+            LatestBroadcaster(max_subscribers=2)
+        )
         reset_calls: list[bool] = []
         info = skeleton_pb2.StreamInfo(schema_version=1, stream_instance_id="test")
         servicer = SkeletonGrpcServicer(
             stream_info=info,
             status=lambda: skeleton_pb2.ServiceStatus(ready=True),
             broadcaster=broadcaster,
+            event_broadcaster=event_broadcaster,
             reset_target=lambda: (reset_calls.append(True) or 123),
             tracking_enabled=True,
         )
@@ -169,18 +257,33 @@ def test_grpc_server_exposes_info_status_and_latest_stream() -> None:
             received_info = await stub.GetStreamInfo(empty_pb2.Empty())
             status = await stub.GetStatus(empty_pb2.Empty())
             broadcaster.publish_nowait(skeleton_pb2.SkeletonFrame(frame_id=9))
+            event_broadcaster.publish_nowait(
+                skeleton_pb2.StreamEvent(
+                    tracking=skeleton_pb2.TrackingStateEvent(
+                        stream_instance_id="test",
+                        state="LOST",
+                        reason="lost_timeout",
+                    )
+                )
+            )
             stream = stub.Subscribe(skeleton_pb2.SubscribeRequest())
             frame = await stream.read()
+            event_stream = stub.SubscribeEvents(skeleton_pb2.SubscribeRequest())
+            event = await event_stream.read()
             reset = await stub.ResetTarget(empty_pb2.Empty())
             assert received_info.stream_instance_id == "test"
             assert status.ready
             assert frame.frame_id == 9
+            assert event.tracking.state == "LOST"
+            assert event.tracking.reason == "lost_timeout"
             assert reset.reset
             assert reset.output_cutoff_ns == 123
             assert reset_calls == [True]
             stream.cancel()
+            event_stream.cancel()
         finally:
             broadcaster.close()
+            event_broadcaster.close()
             await channel.close()
             await server.stop(0)
 

@@ -50,6 +50,11 @@ class SkeletonServiceStub:
                 request_serializer=fastsam__service_dot_proto_dot_skeleton__pb2.SubscribeRequest.SerializeToString,
                 response_deserializer=fastsam__service_dot_proto_dot_skeleton__pb2.SkeletonFrame.FromString,
                 _registered_method=True)
+        self.SubscribeEvents = channel.unary_stream(
+                '/fastsam.teleop.v1.SkeletonService/SubscribeEvents',
+                request_serializer=fastsam__service_dot_proto_dot_skeleton__pb2.SubscribeRequest.SerializeToString,
+                response_deserializer=fastsam__service_dot_proto_dot_skeleton__pb2.StreamEvent.FromString,
+                _registered_method=True)
         self.ResetTarget = channel.unary_unary(
                 '/fastsam.teleop.v1.SkeletonService/ResetTarget',
                 request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
@@ -78,6 +83,12 @@ class SkeletonServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SubscribeEvents(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def ResetTarget(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -101,6 +112,11 @@ def add_SkeletonServiceServicer_to_server(servicer, server):
                     servicer.Subscribe,
                     request_deserializer=fastsam__service_dot_proto_dot_skeleton__pb2.SubscribeRequest.FromString,
                     response_serializer=fastsam__service_dot_proto_dot_skeleton__pb2.SkeletonFrame.SerializeToString,
+            ),
+            'SubscribeEvents': grpc.unary_stream_rpc_method_handler(
+                    servicer.SubscribeEvents,
+                    request_deserializer=fastsam__service_dot_proto_dot_skeleton__pb2.SubscribeRequest.FromString,
+                    response_serializer=fastsam__service_dot_proto_dot_skeleton__pb2.StreamEvent.SerializeToString,
             ),
             'ResetTarget': grpc.unary_unary_rpc_method_handler(
                     servicer.ResetTarget,
@@ -189,6 +205,33 @@ class SkeletonService:
             '/fastsam.teleop.v1.SkeletonService/Subscribe',
             fastsam__service_dot_proto_dot_skeleton__pb2.SubscribeRequest.SerializeToString,
             fastsam__service_dot_proto_dot_skeleton__pb2.SkeletonFrame.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubscribeEvents(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/fastsam.teleop.v1.SkeletonService/SubscribeEvents',
+            fastsam__service_dot_proto_dot_skeleton__pb2.SubscribeRequest.SerializeToString,
+            fastsam__service_dot_proto_dot_skeleton__pb2.StreamEvent.FromString,
             options,
             channel_credentials,
             insecure,

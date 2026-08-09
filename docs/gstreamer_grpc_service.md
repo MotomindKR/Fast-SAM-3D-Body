@@ -52,6 +52,14 @@ does not use `cv2.VideoCapture` and does not require compiling OpenCV with
 GStreamer. The ordinary prebuilt OpenCV wheel is used only for the calibrated
 CPU remap.
 
+Set `inference.inference_mode` to `full` for body plus refined hands, or `body`
+to skip both hand crops, the hand decoder, hand/body fusion, and hand-derived
+refinement. Body-only mode still emits the configured skeletal `joint_set`
+from the body decoder's coarse full-skeleton prediction. It is therefore a
+model fidelity/performance choice, while `joint_set` only controls which
+already-predicted joints are serialized. The active mode is reported by
+`GetStreamInfo`.
+
 String values support `${ENVIRONMENT_VARIABLE}` expansion after safe YAML
 parsing. Missing variables fail startup. Declared artifact and TLS paths are
 resolved relative to the YAML file. The service never prints the configured
@@ -91,17 +99,28 @@ The versioned protobuf source is
 The service exposes:
 
 - `GetStreamInfo`: invariant joint names/parents, conventions, raw calibration,
-  rectified K-prime, profile, config hash, and process instance ID.
-- `Subscribe`: a server stream of flattened packed float arrays. Each client
-  has a capacity-one latest-result queue, so a slow consumer skips intermediate
-  skeletons rather than creating an application backlog.
-- `GetStatus`: readiness, tracking state, source/inference rates, drops, and
-  p95 stage timings.
+  rectified K-prime, profile, inference mode, config hash, and process instance
+  ID.
+- `SubscribeEvents`: the recommended stream. Its `StreamEvent` oneof carries
+  either a skeleton or an explicit tracking transition with state, reason,
+  track ID, candidate count, and source timestamp. No fabricated pose is sent
+  while a target is occluded, ambiguous, or lost.
+- `Subscribe`: the original skeleton-only stream, retained for compatibility.
+  Each stream has a capacity-one latest-result queue, so a slow consumer skips
+  intermediate results rather than creating an application backlog.
+- `GetStatus`: readiness, current tracking state/reason/track ID,
+  source/inference rates, drops, and p95 stage timings.
 - `ResetTarget`: explicitly releases the tracked person and clears the causal
   filter plus every application-level cached output. It is unavailable when
   `person_selection: strict` is configured. Its response contains an output
   monotonic cutoff; after a reset, discard any already-in-flight frame at or
   below that cutoff.
+
+On `OCCLUDED`, `AMBIGUOUS`, `LOST`, or `UNLOCKED`, the service clears all
+cached and queued skeletons and rejects an older in-flight result. A new
+subscriber therefore cannot receive a pose from before the transition.
+`LOST` is terminal for the current target lock; call `ResetTarget` to return to
+`UNLOCKED` and permit a new acquisition.
 
 Run the small synchronous example client in another shell:
 

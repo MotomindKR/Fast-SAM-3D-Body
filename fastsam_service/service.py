@@ -6,17 +6,19 @@ import signal
 import threading
 import time
 from typing import Callable
+import uuid
 
 import numpy as np
 
 from teleop import create_pipeline
+from teleop.tracking import TargetSelection
 
 from .broadcaster import LatestBroadcaster
 from .config import LoadedServiceConfig, validate_declared_files
 from .grpc_server import SkeletonGrpcServicer, create_grpc_server
 from .gstreamer import GStreamerSource, MappedRGBFrame
 from .proto import skeleton_pb2
-from .protocol import skeleton_frame_message, stream_info_message
+from .protocol import skeleton_frame_message, stream_info_message, tracking_state_message
 from .rectification import CameraRectifier
 from .state import ServiceState
 
@@ -104,6 +106,7 @@ def _output_worker(
     pipeline,
     state: ServiceState,
     broadcaster: LatestBroadcaster[skeleton_pb2.SkeletonFrame],
+    event_broadcaster: LatestBroadcaster[skeleton_pb2.StreamEvent],
     loop: asyncio.AbstractEventLoop,
     shutdown_requested: threading.Event,
     report_failure: Callable[[BaseException], None],
@@ -118,6 +121,7 @@ def _output_worker(
                 _publish_if_current,
                 state,
                 broadcaster,
+                event_broadcaster,
                 message,
             )
         if not shutdown_requested.is_set():
@@ -130,10 +134,30 @@ def _output_worker(
 def _publish_if_current(
     state: ServiceState,
     broadcaster: LatestBroadcaster[skeleton_pb2.SkeletonFrame],
+    event_broadcaster: LatestBroadcaster[skeleton_pb2.StreamEvent],
     message: skeleton_pb2.SkeletonFrame,
 ) -> None:
     if state.accept_output(message):
         broadcaster.publish_nowait(message)
+        event_broadcaster.publish_nowait(
+            skeleton_pb2.StreamEvent(skeleton=message)
+        )
+
+
+def _publish_tracking(
+    state: ServiceState,
+    broadcaster: LatestBroadcaster[skeleton_pb2.SkeletonFrame],
+    event_broadcaster: LatestBroadcaster[skeleton_pb2.StreamEvent],
+    message: skeleton_pb2.TrackingStateEvent,
+) -> None:
+    state.record_tracking(message)
+    if message.state not in ("ACQUIRED", "TRACKING", "REACQUIRED"):
+        # Never serve a cached pose while the identity is unavailable.
+        broadcaster.clear()
+        event_broadcaster.clear()
+    event_broadcaster.publish_nowait(
+        skeleton_pb2.StreamEvent(tracking=message)
+    )
 
 
 async def _log_status(
@@ -172,7 +196,12 @@ async def run_service(loaded: LoadedServiceConfig) -> None:
     source = GStreamerSource(config.gstreamer, config.camera)
     pipeline = None
     server = None
-    broadcaster: LatestBroadcaster[skeleton_pb2.SkeletonFrame] | None = None
+    broadcaster = LatestBroadcaster[skeleton_pb2.SkeletonFrame](
+        config.grpc.max_clients
+    )
+    event_broadcaster = LatestBroadcaster[skeleton_pb2.StreamEvent](
+        config.grpc.max_clients
+    )
     ingestion_thread: threading.Thread | None = None
     output_thread: threading.Thread | None = None
     status_task: asyncio.Task[None] | None = None
@@ -183,6 +212,23 @@ async def run_service(loaded: LoadedServiceConfig) -> None:
     stop_event = asyncio.Event()
     worker_errors: list[BaseException] = []
     installed_signals: list[signal.Signals] = []
+    stream_instance_id = str(uuid.uuid4())
+
+    def on_tracking_state(
+        selection: TargetSelection, source_timestamp_ns: int
+    ) -> None:
+        message = tracking_state_message(
+            selection,
+            stream_instance_id=stream_instance_id,
+            source_timestamp_ns=source_timestamp_ns,
+        )
+        loop.call_soon_threadsafe(
+            _publish_tracking,
+            state,
+            broadcaster,
+            event_broadcaster,
+            message,
+        )
 
     def request_signal_shutdown() -> None:
         shutdown_requested.set()
@@ -210,6 +256,11 @@ async def run_service(loaded: LoadedServiceConfig) -> None:
         pipeline = create_pipeline(
             rectifier.camera_intrinsics,
             config=config.inference.to_teleop_config(),
+            on_tracking_state=(
+                on_tracking_state
+                if config.inference.person_selection == "track"
+                else None
+            ),
         )
         source.start()
         state.set_source_running(True)
@@ -245,26 +296,46 @@ async def run_service(loaded: LoadedServiceConfig) -> None:
                 "GStreamer PTS did not advance while the model warmed up"
             )
 
-        stream_info = stream_info_message(loaded, rectifier, pipeline)
-        broadcaster = LatestBroadcaster(config.grpc.max_clients)
+        stream_info = stream_info_message(
+            loaded,
+            rectifier,
+            pipeline,
+            instance_id=stream_instance_id,
+        )
 
         def reset_target() -> int:
             pipeline.reset_target()
             output_cutoff_ns = time.perf_counter_ns()
             state.reset_tracking(output_cutoff_ns)
             broadcaster.clear()
+            event_broadcaster.clear()
+            event_broadcaster.publish_nowait(
+                skeleton_pb2.StreamEvent(
+                    tracking=skeleton_pb2.TrackingStateEvent(
+                        stream_instance_id=stream_instance_id,
+                        event_monotonic_ns=output_cutoff_ns,
+                        state="UNLOCKED",
+                        reason="explicit_reset",
+                    )
+                )
+            )
             return output_cutoff_ns
 
         def service_status() -> skeleton_pb2.ServiceStatus:
             snapshot = state.status(pipeline, source)
-            snapshot.grpc_delivery_drops = broadcaster.delivery_drops
-            snapshot.grpc_subscribers = broadcaster.subscriber_count
+            snapshot.grpc_delivery_drops = (
+                broadcaster.delivery_drops + event_broadcaster.delivery_drops
+            )
+            snapshot.grpc_subscribers = (
+                broadcaster.subscriber_count + event_broadcaster.subscriber_count
+            )
             return snapshot
 
         servicer = SkeletonGrpcServicer(
             stream_info=stream_info,
             status=service_status,
             broadcaster=broadcaster,
+            event_broadcaster=event_broadcaster,
             reset_target=reset_target,
             tracking_enabled=config.inference.person_selection == "track",
         )
@@ -282,6 +353,7 @@ async def run_service(loaded: LoadedServiceConfig) -> None:
                 "pipeline": pipeline,
                 "state": state,
                 "broadcaster": broadcaster,
+                "event_broadcaster": event_broadcaster,
                 "loop": loop,
                 "shutdown_requested": shutdown_requested,
                 "report_failure": report_failure,
@@ -357,8 +429,8 @@ async def run_service(loaded: LoadedServiceConfig) -> None:
                 worker_errors.append(error)
                 state.record_failure(error)
 
-        if broadcaster is not None:
-            broadcaster.close()
+        broadcaster.close()
+        event_broadcaster.close()
         if status_task is not None:
             status_task.cancel()
             await asyncio.gather(status_task, return_exceptions=True)

@@ -8,6 +8,7 @@ service SkeletonService {
   rpc GetStreamInfo(google.protobuf.Empty) returns (StreamInfo);
   rpc GetStatus(google.protobuf.Empty) returns (ServiceStatus);
   rpc Subscribe(SubscribeRequest) returns (stream SkeletonFrame);
+  rpc SubscribeEvents(SubscribeRequest) returns (stream StreamEvent);
   rpc ResetTarget(google.protobuf.Empty) returns (ResetTargetResponse);
 }
 
@@ -40,6 +41,7 @@ message StreamInfo {
   string inference_profile = 12;
   string joint_set = 13;
   CameraCalibration camera = 14;
+  string inference_mode = 15;
 }
 
 message SkeletonFrame {
@@ -62,6 +64,25 @@ message SkeletonFrame {
   optional float pose_ms = 17;
   float pipeline_latency_ms = 18;
   float rectification_ms = 19;
+}
+
+message TrackingStateEvent {
+  string stream_instance_id = 1;
+  uint64 source_timestamp_ns = 2;
+  uint64 event_monotonic_ns = 3;
+  string state = 4;
+  optional uint64 track_id = 5;
+  optional float association_confidence = 6;
+  uint64 target_age_frames = 7;
+  uint32 candidate_count = 8;
+  string reason = 9;
+}
+
+message StreamEvent {
+  oneof event {
+    SkeletonFrame skeleton = 1;
+    TrackingStateEvent tracking = 2;
+  }
 }
 
 message ServiceStatus {
@@ -90,6 +111,8 @@ message ServiceStatus {
   string terminal_failure = 23;
   uint64 grpc_delivery_drops = 24;
   uint32 grpc_subscribers = 25;
+  string tracking_reason = 26;
+  optional uint64 active_track_id = 27;
 }
 
 message ResetTargetResponse {

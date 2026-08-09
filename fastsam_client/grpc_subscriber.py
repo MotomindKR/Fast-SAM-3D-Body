@@ -12,7 +12,13 @@ from fastsam_service.proto import skeleton_pb2, skeleton_pb2_grpc
 from fastsam_service.secrets import redact_secrets
 
 from .config import ClientGrpcConfig
-from .protocol import parse_skeleton_frame, parse_stream_info
+from .protocol import (
+    SkeletonSnapshot,
+    TrackingSnapshot,
+    parse_skeleton_frame,
+    parse_stream_event,
+    parse_stream_info,
+)
 from .state import ClientState
 
 
@@ -32,6 +38,7 @@ class SkeletonSubscriber:
         self._channel: grpc.Channel | None = None
         self._ready_future: Any | None = None
         self._call: Any | None = None
+        self._reset_channel: grpc.Channel | None = None
 
     def _create_channel(self) -> grpc.Channel:
         options: list[tuple[str, int | str]] = [
@@ -83,7 +90,7 @@ class SkeletonSubscriber:
                 self.state.begin_stream(info)
                 self.state.set_grpc_state(
                     "connected",
-                    f"{self.config.target} · {info.inference_profile}",
+                    f"{self.config.target} · {info.inference_profile}/{info.inference_mode}",
                 )
                 logging.info(
                     "Connected to skeleton stream %s (%d joints)",
@@ -91,14 +98,40 @@ class SkeletonSubscriber:
                     info.joint_count,
                 )
                 delay_s = self.config.reconnect_initial_s
-                call = stub.Subscribe(skeleton_pb2.SubscribeRequest())
-                with self._transport_lock:
-                    self._call = call
-                for frame_message in call:
-                    if self.stop_requested.is_set():
-                        break
-                    skeleton = parse_skeleton_frame(frame_message, info)
-                    self.state.publish_skeleton(skeleton)
+                try:
+                    call = stub.SubscribeEvents(skeleton_pb2.SubscribeRequest())
+                    with self._transport_lock:
+                        self._call = call
+                    for event_message in call:
+                        if self.stop_requested.is_set():
+                            break
+                        event = parse_stream_event(event_message, info)
+                        if isinstance(event, SkeletonSnapshot):
+                            self.state.publish_skeleton(event)
+                        elif isinstance(event, TrackingSnapshot):
+                            self.state.publish_tracking(event)
+                            logging.info(
+                                "Tracking state=%s track=%s reason=%s candidates=%d",
+                                event.state,
+                                event.track_id,
+                                event.reason,
+                                event.candidate_count,
+                            )
+                except grpc.RpcError as error:
+                    if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                        raise
+                    logging.warning(
+                        "Server has no tracking-event RPC; using legacy skeleton stream"
+                    )
+                    call = stub.Subscribe(skeleton_pb2.SubscribeRequest())
+                    with self._transport_lock:
+                        self._call = call
+                    for frame_message in call:
+                        if self.stop_requested.is_set():
+                            break
+                        self.state.publish_skeleton(
+                            parse_skeleton_frame(frame_message, info)
+                        )
                 if not self.stop_requested.is_set():
                     raise RuntimeError("gRPC skeleton stream ended")
             except (grpc.FutureCancelledError, grpc.FutureTimeoutError):
@@ -129,15 +162,52 @@ class SkeletonSubscriber:
         )
         logging.warning("Skeleton gRPC connection lost: %s", detail)
 
+    def reset_target(self) -> str:
+        """Synchronously reset the server target using an independent RPC channel."""
+
+        channel = self._create_channel()
+        with self._transport_lock:
+            if self.stop_requested.is_set():
+                channel.close()
+                raise RuntimeError("client is stopping")
+            if self._reset_channel is not None:
+                channel.close()
+                raise RuntimeError("a target reset is already in progress")
+            self._reset_channel = channel
+        try:
+            grpc.channel_ready_future(channel).result(
+                timeout=self.config.connect_timeout_s
+            )
+            response = skeleton_pb2_grpc.SkeletonServiceStub(channel).ResetTarget(
+                empty_pb2.Empty(), timeout=self.config.rpc_timeout_s
+            )
+            if not response.reset:
+                raise RuntimeError(response.message or "server rejected target reset")
+            return response.message or "Target reset accepted"
+        except grpc.FutureTimeoutError as error:
+            raise RuntimeError("target reset connection timed out") from error
+        except grpc.RpcError as error:
+            code = error.code().name if error.code() is not None else "UNKNOWN"
+            detail = redact_secrets(error.details() or "RPC failed")
+            raise RuntimeError(f"{code}: {detail}") from error
+        finally:
+            with self._transport_lock:
+                if self._reset_channel is channel:
+                    self._reset_channel = None
+            channel.close()
+
     def stop(self) -> None:
         self.stop_requested.set()
         with self._transport_lock:
             call = self._call
             ready_future = self._ready_future
             channel = self._channel
+            reset_channel = self._reset_channel
         if call is not None:
             call.cancel()
         if ready_future is not None:
             ready_future.cancel()
         if channel is not None:
             channel.close()
+        if reset_channel is not None:
+            reset_channel.close()

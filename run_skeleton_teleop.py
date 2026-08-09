@@ -191,6 +191,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=512,
         help="Square crop size; requires a matching engine and must be divisible by 64",
     )
+    parser.add_argument(
+        "--inference-mode",
+        choices=("full", "body"),
+        default="full",
+        help=(
+            "Run full body+hand refinement, or body-only inference that skips "
+            "both hand crops, the hand decoder, fusion, and keypoint refinement"
+        ),
+    )
     parser.add_argument("--yolo-engine", default=DEFAULT_YOLO_ENGINE)
     parser.add_argument(
         "--backbone-engine",
@@ -203,7 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help=(
             "Batch adjacent frames for throughput (opt-in; increases latency and "
-            "requires a 3/6/9/12-profile backbone engine)"
+            "uses 3/6/9/12 crop profiles in full mode and 1-4 in body mode)"
         ),
     )
     parser.add_argument(
@@ -272,6 +281,7 @@ def main() -> int:
         image_size=args.image_size,
         yolo_model=args.yolo_engine,
         backbone_engine=args.backbone_engine,
+        inference_mode=args.inference_mode,
         joint_set=args.joint_set,
         smoothing_time_constant_ms=args.smoothing_ms,
         bbox_threshold=args.bbox_threshold,
@@ -285,7 +295,8 @@ def main() -> int:
     )
     runtime_paths = resolve_runtime_paths(runtime_config)
     print(
-        f"Loading profile={args.profile}, image={args.image_size}, "
+        f"Loading profile={args.profile}, mode={args.inference_mode}, "
+        f"image={args.image_size}, "
         f"temporal_batch={args.temporal_batch_size}, source={args.source}, "
         f"detection={'prefetch' if args.nonblocking_detection else 'inline'}, "
         f"person_selection={args.person_selection}",
@@ -434,6 +445,7 @@ def main() -> int:
                 "configuration": {
                     "source": args.source,
                     "profile": args.profile,
+                    "inference_mode": args.inference_mode,
                     "image_size": args.image_size,
                     "temporal_batch_size": args.temporal_batch_size,
                     "detection_mode": (

@@ -6,7 +6,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import PySide6
@@ -32,6 +32,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QPushButton,
     QLabel,
     QMainWindow,
     QSizePolicy,
@@ -296,11 +297,13 @@ class TeleopWindow(QMainWindow):
         config: DisplayConfig,
         state: ClientState,
         stop_requested: threading.Event,
+        request_target_reset: Callable[[], None],
     ):
         super().__init__()
         self.config = config
         self.state = state
         self.stop_requested = stop_requested
+        self.request_target_reset = request_target_reset
         self._last_preview_frame_count = 0
         self._last_skeleton_key: tuple[str, int] | None = None
         self._last_skeleton_stale: bool | None = None
@@ -327,10 +330,15 @@ class TeleopWindow(QMainWindow):
         self.skeleton_status = _label("Skeleton · waiting for gRPC service")
         self.skeleton = SkeletonView(config)
         self.controls = _label(
-            "Left-drag: rotate   Middle-drag: pan   Wheel: zoom   R: reset view"
+            "Left-drag: rotate   Middle-drag: pan   Wheel: zoom   "
+            "R: reset view   T: reset lost target"
         )
+        self.reset_target_button = QPushButton("Reset lost target (T)")
+        self.reset_target_button.setEnabled(False)
+        self.reset_target_button.clicked.connect(self.request_target_reset)
         skeleton_layout.addWidget(self.skeleton_status)
         skeleton_layout.addWidget(self.skeleton, 1)
+        skeleton_layout.addWidget(self.reset_target_button)
         skeleton_layout.addWidget(self.controls)
 
         splitter.addWidget(video_pane)
@@ -340,6 +348,9 @@ class TeleopWindow(QMainWindow):
 
         self._shortcuts = [
             QShortcut(QKeySequence("R"), self, activated=self.skeleton.reset_camera),
+            QShortcut(
+                QKeySequence("T"), self, activated=self.reset_target_button.click
+            ),
             QShortcut(QKeySequence("Q"), self, activated=self.close),
             QShortcut(QKeySequence("Escape"), self, activated=self.close),
         ]
@@ -384,6 +395,18 @@ class TeleopWindow(QMainWindow):
     ) -> None:
         info = snapshot.stream_info
         skeleton = snapshot.skeleton
+        tracking = snapshot.tracking
+        reset_requesting = snapshot.target_reset_state == "requesting"
+        can_reset = (
+            snapshot.grpc_state == "connected"
+            and tracking is not None
+            and tracking.state == "LOST"
+            and not reset_requesting
+        )
+        self.reset_target_button.setEnabled(can_reset)
+        self.reset_target_button.setText(
+            "Resetting target…" if reset_requesting else "Reset lost target (T)"
+        )
         if info is None or skeleton is None:
             if self._skeleton_visible:
                 self.skeleton.clear_skeleton()
@@ -391,6 +414,18 @@ class TeleopWindow(QMainWindow):
                 self._last_skeleton_key = None
                 self._last_skeleton_stale = None
             if not update_status:
+                return
+            if tracking is not None:
+                track = "none" if tracking.track_id is None else str(tracking.track_id)
+                reason = tracking.reason.replace("_", " ")
+                reset_detail = ""
+                if snapshot.target_reset_state in ("requesting", "failed"):
+                    reset_detail = f" · {snapshot.target_reset_detail}"
+                self.skeleton_status.setText(
+                    f"Skeleton · {snapshot.grpc_state} · {tracking.state} · "
+                    f"track {track} · {reason} · "
+                    f"{tracking.candidate_count} candidate(s){reset_detail}"
+                )
                 return
             detail = f" · {snapshot.grpc_detail}" if snapshot.grpc_detail else ""
             self.skeleton_status.setText(f"Skeleton · {snapshot.grpc_state}{detail}")
@@ -405,12 +440,14 @@ class TeleopWindow(QMainWindow):
             self._skeleton_visible = True
         if not update_status:
             return
-        track = "none" if skeleton.track_id is None else str(skeleton.track_id)
+        active_state = skeleton.tracking_state if tracking is None else tracking.state
+        track_id = skeleton.track_id if tracking is None else tracking.track_id
+        track = "none" if track_id is None else str(track_id)
         stale_text = " · STALE" if stale else ""
         self.skeleton_status.setText(
             f"Skeleton · {snapshot.grpc_state}{stale_text} · "
             f"{snapshot.skeleton_fps:.1f} fps · frame {skeleton.frame_id} · "
-            f"track {track} · {skeleton.tracking_state} · "
+            f"track {track} · {active_state} · "
             f"model {skeleton.pipeline_latency_ms:.1f} ms · age {age_ms:.0f} ms"
         )
 
@@ -427,6 +464,7 @@ def run_gui(
     config: DisplayConfig,
     state: ClientState,
     stop_requested: threading.Event,
+    request_target_reset: Callable[[], None],
 ) -> int:
     application = QApplication.instance()
     owns_application = application is None
@@ -437,6 +475,7 @@ def run_gui(
         config=config,
         state=state,
         stop_requested=stop_requested,
+        request_target_reset=request_target_reset,
     )
     window.show()
     if not owns_application:

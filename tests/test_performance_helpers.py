@@ -64,10 +64,28 @@ def test_runtime_paths_do_not_depend_on_consumer_working_directory(
     assert paths.yolo_model == repository / "checkpoints/yolo/yolo11m-pose.engine"
 
 
+def test_body_only_temporal_batches_use_flexible_body_crop_engine(tmp_path):
+    paths = resolve_runtime_paths(
+        TeleopConfig(
+            repository_root=tmp_path,
+            inference_mode="body",
+            temporal_batch_size=4,
+        )
+    )
+
+    assert paths.backbone_engine.name == "backbone_dinov3_fp16.engine"
+
+
+def test_runtime_rejects_unknown_inference_mode():
+    with pytest.raises(ValueError, match="inference_mode"):
+        TeleopConfig(inference_mode="hands")
+
+
 def test_target_tracking_cli_defaults_and_validation():
     parser = build_parser()
     defaults = parser.parse_args(["--intrinsics", "camera.json"])
     assert defaults.person_selection == "strict"
+    assert defaults.inference_mode == "full"
     assert defaults.target_init == "center"
     assert not hasattr(defaults, "address")
     assert not hasattr(defaults, "topic")
@@ -85,6 +103,10 @@ def test_target_tracking_cli_defaults_and_validation():
     )
     assert tracking.person_selection == "track"
     assert tracking.target_max_gap_ms == 500.0
+    body = parser.parse_args(
+        ["--intrinsics", "camera.json", "--inference-mode", "body"]
+    )
+    assert body.inference_mode == "body"
     with pytest.raises(SystemExit):
         parser.parse_args(["--intrinsics", "camera.json", "--target-max-cost", "1.1"])
 

@@ -115,6 +115,9 @@ and are not installed by this skeletal runtime path.
 The wrapper defaults to strict single-person input and also offers an opt-in
 multi-person target lock (`--person-selection track`) that rejects ambiguous
 identity changes and requires an explicit reset after target loss.
+Use `--inference-mode body` to skip hand-crop inference and refinement when a
+robot only needs the coarse body-decoder skeleton; `full` remains the fidelity
+default.
 
 For a standalone deployment process, `fastsam3dbody-serve` instead owns one
 user-configured GStreamer source, rectifies raw pinhole or fisheye frames using
