@@ -1,11 +1,26 @@
 from __future__ import annotations
 
+from importlib.metadata import version
 import os
+import signal
 import sys
 import threading
 import time
+from typing import Any
 
 import numpy as np
+import PySide6
+
+# The client-only environment installs PySide6-Essentials, which contains all
+# Qt/OpenGL modules used here but omits two metadata attributes from the full
+# PySide6 metapackage. pyqtgraph uses those attributes for binding detection.
+if not hasattr(PySide6, "__version__"):
+    PySide6.__version__ = version("PySide6-Essentials")
+if not hasattr(PySide6, "__version_info__"):
+    PySide6.__version_info__ = tuple(
+        int(part) for part in PySide6.__version__.split(".")
+    )
+
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
@@ -65,6 +80,25 @@ import pyqtgraph.opengl as gl
 from .config import DisplayConfig
 from .protocol import SkeletonSnapshot, SkeletonStreamInfo
 from .state import ClientSnapshot, ClientState
+
+
+def _exec_application_with_sigint(
+    application: Any,
+    stop_requested: threading.Event,
+) -> int:
+    """Run Qt while mapping terminal Ctrl-C to the normal shutdown path."""
+
+    previous_handler = signal.getsignal(signal.SIGINT)
+
+    def request_shutdown(_signum: int, _frame: object) -> None:
+        stop_requested.set()
+        application.quit()
+
+    signal.signal(signal.SIGINT, request_shutdown)
+    try:
+        return int(application.exec())
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
 
 
 class VideoWidget(QWidget):
@@ -267,7 +301,7 @@ class TeleopWindow(QMainWindow):
         self.config = config
         self.state = state
         self.stop_requested = stop_requested
-        self._last_preview_pts_ns: int | None = None
+        self._last_preview_frame_count = 0
         self._last_skeleton_key: tuple[str, int] | None = None
         self._last_skeleton_stale: bool | None = None
         self._skeleton_visible = False
@@ -327,9 +361,12 @@ class TeleopWindow(QMainWindow):
 
     def _update_video(self, snapshot: ClientSnapshot, *, update_status: bool) -> None:
         preview = snapshot.preview
-        if preview is not None and preview.pts_ns != self._last_preview_pts_ns:
+        if (
+            preview is not None
+            and snapshot.preview_frames != self._last_preview_frame_count
+        ):
             self.video.set_rgb(preview.image_rgb)
-            self._last_preview_pts_ns = preview.pts_ns
+            self._last_preview_frame_count = snapshot.preview_frames
         if not update_status:
             return
         self.video_status.setText(
@@ -404,4 +441,4 @@ def run_gui(
     window.show()
     if not owns_application:
         return 0
-    return int(application.exec())
+    return _exec_application_with_sigint(application, stop_requested)

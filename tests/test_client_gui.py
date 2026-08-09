@@ -1,9 +1,43 @@
 from __future__ import annotations
 
+import signal
+import threading
+
 import numpy as np
 import pytest
 
-from fastsam_client.gui import camera_to_viewer_coordinates, confidence_colors
+from fastsam_client.gui import (
+    _exec_application_with_sigint,
+    camera_to_viewer_coordinates,
+    confidence_colors,
+)
+
+
+class _SignalApplication:
+    def __init__(self) -> None:
+        self.quit_requested = False
+
+    def exec(self) -> int:
+        handler = signal.getsignal(signal.SIGINT)
+        assert callable(handler)
+        handler(signal.SIGINT, None)
+        return 0
+
+    def quit(self) -> None:
+        self.quit_requested = True
+
+
+def test_sigint_requests_clean_application_shutdown() -> None:
+    application = _SignalApplication()
+    stop_requested = threading.Event()
+    previous_handler = signal.getsignal(signal.SIGINT)
+
+    result = _exec_application_with_sigint(application, stop_requested)
+
+    assert result == 0
+    assert application.quit_requested
+    assert stop_requested.is_set()
+    assert signal.getsignal(signal.SIGINT) is previous_handler
 
 
 def test_camera_to_viewer_coordinates_is_root_centered_and_right_handed() -> None:

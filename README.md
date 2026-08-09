@@ -129,6 +129,10 @@ stream, and displays a mouse-rotatable 3D skeleton beside the video using
 PySide6 and OpenGL. See [the camera client guide](docs/camera_client.md),
 [`examples/client.camera.yaml`](examples/client.camera.yaml), and the matching
 [`examples/service.udp.pinhole.yaml`](examples/service.udp.pinhole.yaml).
+It also has a macOS-compatible, inference-free Nix shell: enter it with
+`nix develop .#client` and start from
+[`examples/client.macos.yaml`](examples/client.macos.yaml). On macOS this
+client shell is also the default selected by plain `nix develop`.
 
 ### TensorRT Acceleration (Optional)
 

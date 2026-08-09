@@ -6,7 +6,9 @@ __pycache__/
 .direnv/
 .uv-python/
 .venv/
+.client-venv/
 *.egg-info/
+/client.yaml
 
 # Ignore large model files but keep configs
 checkpoints/**/*.ckpt

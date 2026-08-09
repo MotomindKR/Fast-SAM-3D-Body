@@ -3,12 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import threading
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .config import CameraConfig, GStreamerConfig
 from .secrets import redact_secrets
+
+if TYPE_CHECKING:
+    from .config import CameraConfig, GStreamerConfig
 
 
 class GStreamerUnavailableError(RuntimeError):

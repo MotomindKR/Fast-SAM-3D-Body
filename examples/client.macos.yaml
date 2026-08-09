@@ -1,0 +1,51 @@
+schema_version: 1
+
+gstreamer:
+  # macOS AVFoundation camera source. List camera devices with:
+  #   gst-device-monitor-1.0 Video/Source
+  # Change device-index and both remote addresses as needed.
+  pipeline: >-
+    avfvideosrc device-index=0 do-timestamp=true !
+    video/x-raw,width=1280,height=720,framerate=30/1 !
+    videoconvert !
+    video/x-raw,format=I420,width=1280,height=720,framerate=30/1 !
+    tee name=camera_split
+    camera_split. ! queue leaky=downstream max-size-buffers=1
+    max-size-bytes=0 max-size-time=0 !
+    videoscale ! videoconvert !
+    video/x-raw,format=RGB,width=640,height=360 !
+    appsink name=previewsink
+    camera_split. ! queue leaky=downstream max-size-buffers=1
+    max-size-bytes=0 max-size-time=0 !
+    x264enc tune=zerolatency speed-preset=ultrafast bitrate=4000
+    key-int-max=30 bframes=0 !
+    h264parse ! rtph264pay pt=96 config-interval=1 mtu=1200 !
+    udpsink name=videosink host=127.0.0.1 port=5000
+    sync=false async=false
+  preview_appsink_name: previewsink
+  udp_sink_name: videosink
+  preview_width: 640
+  preview_height: 360
+  startup_timeout_s: 10
+  pull_timeout_ms: 500
+
+grpc:
+  target: 127.0.0.1:50051
+  connect_timeout_s: 5
+  rpc_timeout_s: 5
+  reconnect_initial_s: 0.25
+  reconnect_max_s: 5
+
+display:
+  title: Fast SAM 3D Body Teleoperation
+  refresh_hz: 60
+  confidence_threshold: 0.2
+  root_centered: true
+  axis_span_m: 2.5
+  mirror_preview: true
+  show_grid: true
+
+runtime:
+  stats_interval_s: 2
+  shutdown_timeout_s: 3
+  log_level: INFO

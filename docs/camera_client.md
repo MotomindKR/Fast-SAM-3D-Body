@@ -36,11 +36,32 @@ Prepare the client on the camera/display machine. Edit both `host=` in the
 GStreamer pipeline and `grpc.target` to name the inference machine:
 
 ```bash
-nix develop
+nix develop .#client
 cp examples/client.camera.yaml client.yaml
 fastsam3dbody-client --config client.yaml --check-config
 fastsam3dbody-client --config client.yaml
 ```
+
+On macOS, the client-only shell is also the default and contains no inference
+dependencies, so either `nix develop` or `nix develop .#client` works. Start
+from the AVFoundation example instead of the Linux V4L2 example:
+
+```bash
+nix develop .#client
+cp examples/client.macos.yaml client.yaml
+# Edit videosink host=... and grpc.target, then:
+fastsam3dbody-client --config client.yaml --check-config
+fastsam3dbody-client --config client.yaml
+```
+
+The first camera launch should cause macOS to request Camera access for the
+terminal application. If access was denied, enable it under System Settings →
+Privacy & Security → Camera. List the camera devices visible to GStreamer with
+`gst-device-monitor-1.0 Video/Source` and set `device-index` in the pipeline.
+The macOS shell targets Apple Silicon (`aarch64-darwin`). Nix supplies Python
+3.11 and native GStreamer/PyGObject, while uv installs only the pinned client
+wheels into `.client-venv`. It does not use the inference `.venv` or install
+CUDA, Torch, TensorRT, OpenCV, model dependencies, or checkpoints.
 
 Starting the client first is convenient: it can send UDP continuously and its
 gRPC worker will reconnect until inference becomes ready. Then launch the
