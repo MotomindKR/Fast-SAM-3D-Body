@@ -28,11 +28,12 @@ def _stats_worker(
         snapshot = state.snapshot()
         logging.info(
             "camera=%.1f fps skeleton=%.1f fps preview_drops=%d "
-            "grpc=%s frames=%d/%d",
+            "grpc=%s tracking=%s frames=%d/%d",
             snapshot.preview_fps,
             snapshot.skeleton_fps,
             snapshot.preview_drops,
             snapshot.grpc_state,
+            "unknown" if snapshot.tracking is None else snapshot.tracking.state,
             snapshot.preview_frames,
             snapshot.skeleton_frames,
         )
@@ -49,6 +50,30 @@ def run_client(loaded: LoadedClientConfig) -> None:
     capture_thread: threading.Thread | None = None
     grpc_thread: threading.Thread | None = None
     stats_thread: threading.Thread | None = None
+    reset_thread: threading.Thread | None = None
+
+    def request_target_reset() -> None:
+        nonlocal reset_thread
+        if stop_requested.is_set() or not state.begin_target_reset():
+            return
+
+        def reset_worker() -> None:
+            try:
+                detail = subscriber.reset_target()
+            except RuntimeError as error:
+                detail = str(error)
+                state.finish_target_reset(succeeded=False, detail=detail)
+                logging.warning("Target reset failed: %s", detail)
+            else:
+                state.finish_target_reset(succeeded=True, detail=detail)
+                logging.info("%s", detail)
+
+        reset_thread = threading.Thread(
+            target=reset_worker,
+            name="fastsam-client-target-reset",
+            daemon=True,
+        )
+        reset_thread.start()
     try:
         video.start()
         capture_thread = threading.Thread(
@@ -88,13 +113,14 @@ def run_client(loaded: LoadedClientConfig) -> None:
             config=loaded.config.display,
             state=state,
             stop_requested=stop_requested,
+            request_target_reset=request_target_reset,
         )
     finally:
         stop_requested.set()
         subscriber.stop()
         video.stop()
         timeout_s = loaded.config.runtime.shutdown_timeout_s
-        for thread in (capture_thread, grpc_thread, stats_thread):
+        for thread in (capture_thread, grpc_thread, stats_thread, reset_thread):
             if thread is not None:
                 thread.join(timeout_s)
                 if thread.is_alive():

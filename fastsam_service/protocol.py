@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import TYPE_CHECKING
 import uuid
 
 import numpy as np
 
 from teleop import SkeletonFrame
+from teleop.tracking import TargetSelection
 
 from .config import LoadedServiceConfig
 from .proto import skeleton_pb2
@@ -53,6 +55,35 @@ def skeleton_frame_message(
     return message
 
 
+def tracking_state_message(
+    selection: TargetSelection,
+    *,
+    stream_instance_id: str,
+    source_timestamp_ns: int,
+    event_monotonic_ns: int | None = None,
+) -> skeleton_pb2.TrackingStateEvent:
+    """Serialize a detector-state transition independently of pose output."""
+
+    message = skeleton_pb2.TrackingStateEvent(
+        stream_instance_id=stream_instance_id,
+        source_timestamp_ns=source_timestamp_ns,
+        event_monotonic_ns=(
+            time.perf_counter_ns()
+            if event_monotonic_ns is None
+            else event_monotonic_ns
+        ),
+        state=selection.state,
+        target_age_frames=selection.target_age_frames,
+        candidate_count=selection.candidate_count,
+        reason=selection.reason,
+    )
+    if selection.track_id is not None:
+        message.track_id = selection.track_id
+    if selection.association_confidence is not None:
+        message.association_confidence = selection.association_confidence
+    return message
+
+
 def stream_info_message(
     loaded: LoadedServiceConfig,
     rectifier: CameraRectifier,
@@ -90,6 +121,7 @@ def stream_info_message(
         inference_profile=config.inference.profile,
         joint_set=config.inference.joint_set,
         camera=camera,
+        inference_mode=config.inference.inference_mode,
     )
 
 

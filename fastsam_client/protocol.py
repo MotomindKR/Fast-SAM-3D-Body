@@ -19,6 +19,7 @@ class SkeletonStreamInfo:
     coordinate_frame: str
     position_units: str
     inference_profile: str
+    inference_mode: str
     joint_set: str
 
     @property
@@ -40,6 +41,19 @@ class SkeletonSnapshot:
     track_id: int | None
     pipeline_latency_ms: float
     rectification_ms: float
+    received_monotonic_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrackingSnapshot:
+    stream_instance_id: str
+    source_timestamp_ns: int
+    state: str
+    track_id: int | None
+    association_confidence: float | None
+    target_age_frames: int
+    candidate_count: int
+    reason: str
     received_monotonic_ns: int
 
 
@@ -113,6 +127,14 @@ def parse_stream_info(message: skeleton_pb2.StreamInfo) -> SkeletonStreamInfo:
         raise ValueError(
             f"Unsupported quaternion order {message.quaternion_order!r}; expected 'xyzw'"
         )
+    # The field was added to schema v1 after the original full-only service.
+    # An absent proto3 string from an older server therefore means "full".
+    inference_mode = message.inference_mode or "full"
+    if inference_mode not in ("full", "body"):
+        raise ValueError(
+            f"Unsupported inference mode {inference_mode!r}; "
+            "expected 'full' or 'body'"
+        )
     return SkeletonStreamInfo(
         schema_version=int(message.schema_version),
         stream_instance_id=message.stream_instance_id,
@@ -122,6 +144,7 @@ def parse_stream_info(message: skeleton_pb2.StreamInfo) -> SkeletonStreamInfo:
         coordinate_frame=message.coordinate_frame,
         position_units=message.position_units,
         inference_profile=message.inference_profile,
+        inference_mode=inference_mode,
         joint_set=message.joint_set,
     )
 
@@ -175,3 +198,57 @@ def parse_skeleton_frame(
         rectification_ms=rectification_ms,
         received_monotonic_ns=time.monotonic_ns(),
     )
+
+
+def parse_tracking_event(
+    message: skeleton_pb2.TrackingStateEvent,
+    info: SkeletonStreamInfo,
+) -> TrackingSnapshot:
+    if message.stream_instance_id != info.stream_instance_id:
+        raise ValueError("Tracking event belongs to a different stream instance")
+    valid_states = {
+        "UNLOCKED",
+        "ACQUIRED",
+        "TRACKING",
+        "OCCLUDED",
+        "AMBIGUOUS",
+        "REACQUIRED",
+        "LOST",
+    }
+    if message.state not in valid_states:
+        raise ValueError(f"Unsupported tracking state {message.state!r}")
+    if not message.reason:
+        raise ValueError("Tracking event has no reason")
+    association_confidence = (
+        float(message.association_confidence)
+        if message.HasField("association_confidence")
+        else None
+    )
+    if association_confidence is not None and (
+        not math.isfinite(association_confidence)
+        or not 0.0 <= association_confidence <= 1.0
+    ):
+        raise ValueError("Tracking association confidence must be in [0,1]")
+    return TrackingSnapshot(
+        stream_instance_id=message.stream_instance_id,
+        source_timestamp_ns=int(message.source_timestamp_ns),
+        state=message.state,
+        track_id=int(message.track_id) if message.HasField("track_id") else None,
+        association_confidence=association_confidence,
+        target_age_frames=int(message.target_age_frames),
+        candidate_count=int(message.candidate_count),
+        reason=message.reason,
+        received_monotonic_ns=time.monotonic_ns(),
+    )
+
+
+def parse_stream_event(
+    message: skeleton_pb2.StreamEvent,
+    info: SkeletonStreamInfo,
+) -> SkeletonSnapshot | TrackingSnapshot:
+    event_type = message.WhichOneof("event")
+    if event_type == "skeleton":
+        return parse_skeleton_frame(message.skeleton, info)
+    if event_type == "tracking":
+        return parse_tracking_event(message.tracking, info)
+    raise ValueError("StreamEvent has no event payload")

@@ -34,6 +34,7 @@ camera:
 
 inference:
   profile: balanced
+  inference_mode: full
   image_size: 512
   joint_set: teleop
   smoothing_time_constant_ms: 35

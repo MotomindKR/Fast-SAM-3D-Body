@@ -20,9 +20,24 @@ def main() -> None:
         joint_count = len(info.joint_names)
         print(
             f"instance={info.stream_instance_id} joints={joint_count} "
-            f"camera={info.camera.output_width}x{info.camera.output_height}"
+            f"camera={info.camera.output_width}x{info.camera.output_height} "
+            f"inference={info.inference_profile}/{info.inference_mode}"
         )
-        for frame in stub.Subscribe(skeleton_pb2.SubscribeRequest()):
+        for event in stub.SubscribeEvents(skeleton_pb2.SubscribeRequest()):
+            event_type = event.WhichOneof("event")
+            if event_type == "tracking":
+                tracking = event.tracking
+                track_id = (
+                    tracking.track_id if tracking.HasField("track_id") else "none"
+                )
+                print(
+                    f"tracking={tracking.state} track={track_id} "
+                    f"reason={tracking.reason} candidates={tracking.candidate_count}"
+                )
+                continue
+            if event_type != "skeleton":
+                continue
+            frame = event.skeleton
             positions = np.asarray(frame.joint_positions, dtype=np.float32).reshape(
                 joint_count, 3
             )

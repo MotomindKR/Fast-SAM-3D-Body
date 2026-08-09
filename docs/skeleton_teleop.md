@@ -79,6 +79,23 @@ person/pose alignment regression in testing. Available profiles are:
 | `balanced` | on | off | pruned | Recommended live profile |
 | `fast` | off | off | pruned | Experimental; alignment can fail |
 
+Inference mode is an independent choice. `full` runs the body crop plus two
+hand crops, the hand decoder, hand/body fusion, and hand-derived keypoint
+refinement. `body` runs only the body crop and body decoder. The body decoder
+still returns the native full skeleton, including its coarse wrist/finger
+prediction, so `joint_set` remains an output-selection concern rather than a
+compute switch.
+
+On the RTX 5090 at 512 pixels with the balanced profile and inline YOLO-Pose,
+20 alternating steady calls measured 56.41 ms / 17.73 FPS for `full` and
+30.35 ms / 32.95 FPS for `body`: 46.2% less estimator time and 85.8% more
+throughput. This is a fidelity tradeoff, not merely output pruning. On the
+repository example, the body-only result differed from full refinement by
+33.18 mm mean joint position and 25.37 degrees mean global joint rotation over
+all native joints. Those are reference-output deltas, not ground-truth errors.
+Use body-only mode when the robot does not require refined hands, and validate
+the particular retargeting joints and motions before deployment.
+
 Each DINOv3 TensorRT engine has a fixed spatial shape. The wrapper automatically
 selects the matching engine when it exists and otherwise falls back to PyTorch
 for a single-frame run. The tested sizes are 384, 448, and 512. Full-model input
@@ -109,6 +126,8 @@ python run_skeleton_teleop.py \
 
 The generated `backbone_dinov3_batched_fp16.engine` shares weights across its
 four TensorRT profiles; the runtime selects the exact profile automatically.
+This 3/6/9/12 crop engine is for `full` mode. Body-only temporal batches use
+the regular flexible engine because they contain only 1-4 body crops.
 Batch 1 remains the low-latency default. Batches 2 and 3 can use detector
 prefetch for additional completed-output throughput. Batch 4 is the fastest
 tested inline setting, but detector prefetch hurts it because the GPU is already
@@ -221,6 +240,7 @@ pipeline = create_pipeline(
     intrinsics,
     config=TeleopConfig(
         profile="balanced",
+        inference_mode="body",
         temporal_batch_size=1,
         prefetch_detections=True,
         person_selection="track",
