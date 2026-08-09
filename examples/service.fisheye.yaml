@@ -26,6 +26,7 @@ camera:
 
 inference:
   profile: balanced
+  inference_mode: full
   prefetch_detections: true
   person_selection: track
 

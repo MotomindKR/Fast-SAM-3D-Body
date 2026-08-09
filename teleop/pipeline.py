@@ -141,10 +141,12 @@ class SkeletonTeleopPipeline:
         estimator,
         camera_intrinsics: np.ndarray | torch.Tensor,
         on_skeleton: Callable[[SkeletonFrame], None] | None = None,
+        on_tracking_state: Callable[[TargetSelection, int], None] | None = None,
         joint_set: str = "teleop",
         smoothing_time_constant_ms: float = 35.0,
         bbox_threshold: float = 0.5,
         hand_box_source: str = "yolo_pose",
+        inference_mode: str = "full",
         strict_single_person: bool = True,
         temporal_batch_size: int = 1,
         prefetch_detections: bool = False,
@@ -157,7 +159,13 @@ class SkeletonTeleopPipeline:
         self.estimator = estimator
         if on_skeleton is not None and not callable(on_skeleton):
             raise TypeError("on_skeleton must be callable")
+        if on_tracking_state is not None and not callable(on_tracking_state):
+            raise TypeError("on_tracking_state must be callable")
         self.on_skeleton = on_skeleton
+        self.on_tracking_state = on_tracking_state
+        if inference_mode not in ("full", "body"):
+            raise ValueError("inference_mode must be full or body")
+        self.inference_mode = inference_mode
         self.camera_intrinsics = torch.as_tensor(camera_intrinsics, dtype=torch.float32)
         if self.camera_intrinsics.shape == (3, 3):
             self.camera_intrinsics = self.camera_intrinsics.unsqueeze(0)
@@ -208,6 +216,7 @@ class SkeletonTeleopPipeline:
         )
         self._target_control_lock = threading.RLock()
         self._last_filter_track_id: int | None = None
+        self._last_tracking_notification: tuple[object, ...] | None = None
 
         self.metrics = PipelineMetrics()
         self._slot: _LatestFrameSlot | _LatestFrameBatchSlot = (
@@ -349,10 +358,22 @@ class SkeletonTeleopPipeline:
         if self.target_tracker is None:
             return (detection_result, None) if detection_count == 1 else (None, None)
 
+        notify_tracking = False
         with self._target_control_lock:
             selection = self.target_tracker.update(
                 detection_result, image_rgb, timestamp_ns
             )
+            notification = (
+                selection.state,
+                selection.track_id,
+                selection.reason,
+                selection.candidate_count,
+            )
+            if notification != self._last_tracking_notification:
+                self._last_tracking_notification = notification
+                notify_tracking = True
+        if notify_tracking and self.on_tracking_state is not None:
+            self.on_tracking_state(selection, timestamp_ns)
         if record_metrics:
             if selection.state == "ACQUIRED":
                 self.metrics.increment("target_acquired")
@@ -375,6 +396,7 @@ class SkeletonTeleopPipeline:
             self.target_tracker.reset()
             self.filter.reset()
             self._last_filter_track_id = None
+            self._last_tracking_notification = None
 
     def warmup(self, image_rgb: np.ndarray, iterations: int = 2) -> bool:
         """Warm model shapes with one RGB uint8 HWC matrix before start()."""
@@ -413,6 +435,7 @@ class SkeletonTeleopPipeline:
                     cam_int=self.camera_intrinsics,
                     bbox_thr=self.bbox_threshold,
                     hand_box_source=self.hand_box_source,
+                    inference_type=self.inference_mode,
                 )
             elif self.temporal_batch_size == 1:
                 outputs = self.estimator.process_one_image(
@@ -420,6 +443,7 @@ class SkeletonTeleopPipeline:
                     cam_int=self.camera_intrinsics,
                     bbox_thr=self.bbox_threshold,
                     hand_box_source=self.hand_box_source,
+                    inference_type=self.inference_mode,
                     output_type="skeleton",
                     require_single_person=self.strict_single_person,
                 )
@@ -430,6 +454,7 @@ class SkeletonTeleopPipeline:
                     cam_int=self.camera_intrinsics,
                     bbox_thr=self.bbox_threshold,
                     hand_box_source=self.hand_box_source,
+                    inference_type=self.inference_mode,
                 )
             if (
                 self.temporal_batch_size == 1
@@ -583,6 +608,7 @@ class SkeletonTeleopPipeline:
                         cam_int=self.camera_intrinsics,
                         bbox_thr=self.bbox_threshold,
                         hand_box_source=self.hand_box_source,
+                        inference_type=self.inference_mode,
                     )
                 elif self.temporal_batch_size == 1:
                     outputs = self.estimator.process_one_image(
@@ -590,6 +616,7 @@ class SkeletonTeleopPipeline:
                         cam_int=self.camera_intrinsics,
                         bbox_thr=self.bbox_threshold,
                         hand_box_source=self.hand_box_source,
+                        inference_type=self.inference_mode,
                         output_type="skeleton",
                         require_single_person=self.strict_single_person,
                     )
@@ -599,6 +626,7 @@ class SkeletonTeleopPipeline:
                         cam_int=self.camera_intrinsics,
                         bbox_thr=self.bbox_threshold,
                         hand_box_source=self.hand_box_source,
+                        inference_type=self.inference_mode,
                     )
                 inference_end_ns = time.perf_counter_ns()
                 inference_ms = (inference_end_ns - inference_start_ns) / 1e6

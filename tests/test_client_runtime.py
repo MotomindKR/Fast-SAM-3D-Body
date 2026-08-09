@@ -12,7 +12,12 @@ import pytest
 
 from fastsam_client.config import ClientGrpcConfig, ClientGStreamerConfig
 from fastsam_client.grpc_subscriber import SkeletonSubscriber
-from fastsam_client.protocol import parse_skeleton_frame, parse_stream_info
+from fastsam_client.protocol import (
+    parse_skeleton_frame,
+    parse_stream_event,
+    parse_stream_info,
+    parse_tracking_event,
+)
 from fastsam_client.state import ClientState
 from fastsam_client.video import CameraUdpPipeline
 from fastsam_service.config import CameraConfig, GStreamerConfig
@@ -31,6 +36,7 @@ def _info(instance_id: str = "test-stream") -> skeleton_pb2.StreamInfo:
         quaternion_order="xyzw",
         position_units="meters",
         inference_profile="balanced",
+        inference_mode="body",
         joint_set="teleop",
     )
 
@@ -58,11 +64,19 @@ def test_client_protocol_validates_and_reshapes_stream() -> None:
     frame = parse_skeleton_frame(_frame(), info)
 
     assert info.joint_count == 3
+    assert info.inference_mode == "body"
     assert info.joint_parents.tolist() == [-1, 0, 1]
     assert frame.joint_positions.shape == (3, 3)
     assert frame.joint_confidence.tolist() == pytest.approx([0.9, 0.8, 0.7])
     assert frame.track_id == 2
     assert not frame.joint_positions.flags.writeable
+
+
+def test_client_treats_legacy_missing_inference_mode_as_full() -> None:
+    message = _info()
+    message.ClearField("inference_mode")
+
+    assert parse_stream_info(message).inference_mode == "full"
 
 
 def test_client_protocol_rejects_cycle_and_malformed_frame() -> None:
@@ -77,6 +91,63 @@ def test_client_protocol_rejects_cycle_and_malformed_frame() -> None:
     del malformed.joint_positions[-1]
     with pytest.raises(ValueError, match="expected 9"):
         parse_skeleton_frame(malformed, info)
+
+
+def test_tracking_event_clears_client_pose_and_preserves_reason() -> None:
+    info = parse_stream_info(_info())
+    state = ClientState()
+    state.begin_stream(info)
+    state.publish_skeleton(parse_skeleton_frame(_frame(), info))
+    event = skeleton_pb2.TrackingStateEvent(
+        stream_instance_id=info.stream_instance_id,
+        source_timestamp_ns=200,
+        state="LOST",
+        track_id=2,
+        target_age_frames=12,
+        candidate_count=1,
+        reason="lost_timeout",
+    )
+
+    tracking = parse_tracking_event(event, info)
+    state.publish_tracking(tracking)
+    stale_frame = _frame(frame_id=8)
+    state.publish_skeleton(parse_skeleton_frame(stale_frame, info))
+    snapshot = state.snapshot()
+
+    assert snapshot.skeleton is None
+    assert snapshot.tracking is not None
+    assert snapshot.tracking.state == "LOST"
+    assert snapshot.tracking.reason == "lost_timeout"
+    parsed = parse_stream_event(
+        skeleton_pb2.StreamEvent(tracking=event), info
+    )
+    assert parsed.state == tracking.state
+    assert parsed.reason == tracking.reason
+
+
+def test_tracking_event_rejects_wrong_stream_instance() -> None:
+    with pytest.raises(ValueError, match="different stream"):
+        parse_tracking_event(
+            skeleton_pb2.TrackingStateEvent(
+                stream_instance_id="wrong",
+                state="LOST",
+                reason="lost_timeout",
+            ),
+            parse_stream_info(_info()),
+        )
+
+
+def test_client_state_prevents_concurrent_target_resets() -> None:
+    state = ClientState()
+
+    assert state.begin_target_reset()
+    assert not state.begin_target_reset()
+    state.finish_target_reset(succeeded=False, detail="reset failed")
+
+    snapshot = state.snapshot()
+    assert snapshot.target_reset_state == "failed"
+    assert snapshot.target_reset_detail == "reset failed"
+    assert state.begin_target_reset()
 
 
 class _OneFrameServicer(skeleton_pb2_grpc.SkeletonServiceServicer):
@@ -96,7 +167,29 @@ class _OneFrameServicer(skeleton_pb2_grpc.SkeletonServiceServicer):
 
     def ResetTarget(self, request, context):  # noqa: N802
         del request, context
-        return skeleton_pb2.ResetTargetResponse(reset=True)
+        return skeleton_pb2.ResetTargetResponse(
+            reset=True,
+            message="Target lock and causal filter reset",
+        )
+
+
+class _TrackingEventServicer(_OneFrameServicer):
+    def SubscribeEvents(self, request, context):  # noqa: N802
+        del request
+        yield skeleton_pb2.StreamEvent(skeleton=_frame())
+        time.sleep(0.05)
+        yield skeleton_pb2.StreamEvent(
+            tracking=skeleton_pb2.TrackingStateEvent(
+                stream_instance_id="test-stream",
+                source_timestamp_ns=200,
+                state="LOST",
+                track_id=2,
+                target_age_frames=5,
+                reason="lost_timeout",
+            )
+        )
+        while context.is_active():
+            time.sleep(0.01)
 
 
 def test_synchronous_subscriber_receives_and_stops_cleanly() -> None:
@@ -126,6 +219,68 @@ def test_synchronous_subscriber_receives_and_stops_cleanly() -> None:
         assert snapshot.grpc_state == "connected"
         assert snapshot.skeleton is not None
         assert snapshot.skeleton.frame_id == 7
+    finally:
+        subscriber.stop()
+        thread.join(2.0)
+        server.stop(0).wait(2.0)
+    assert not thread.is_alive()
+
+
+def test_synchronous_client_can_reset_target() -> None:
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    skeleton_pb2_grpc.add_SkeletonServiceServicer_to_server(_OneFrameServicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    stop_requested = threading.Event()
+    subscriber = SkeletonSubscriber(
+        ClientGrpcConfig(
+            target=f"127.0.0.1:{port}",
+            connect_timeout_s=2,
+            rpc_timeout_s=2,
+        ),
+        ClientState(),
+        stop_requested,
+    )
+    try:
+        assert subscriber.reset_target() == "Target lock and causal filter reset"
+    finally:
+        subscriber.stop()
+        server.stop(0).wait(2.0)
+
+
+def test_synchronous_subscriber_reports_lost_and_clears_pose() -> None:
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    skeleton_pb2_grpc.add_SkeletonServiceServicer_to_server(
+        _TrackingEventServicer(), server
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    stop_requested = threading.Event()
+    state = ClientState()
+    subscriber = SkeletonSubscriber(
+        ClientGrpcConfig(
+            target=f"127.0.0.1:{port}",
+            connect_timeout_s=2,
+            reconnect_initial_s=0.05,
+            reconnect_max_s=0.1,
+        ),
+        state,
+        stop_requested,
+    )
+    thread = threading.Thread(target=subscriber.run)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            snapshot = state.snapshot()
+            if snapshot.tracking is not None and snapshot.tracking.state == "LOST":
+                break
+            time.sleep(0.01)
+        snapshot = state.snapshot()
+        assert snapshot.grpc_state == "connected"
+        assert snapshot.skeleton is None
+        assert snapshot.tracking is not None
+        assert snapshot.tracking.reason == "lost_timeout"
     finally:
         subscriber.stop()
         thread.join(2.0)

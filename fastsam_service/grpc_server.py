@@ -19,12 +19,14 @@ class SkeletonGrpcServicer(skeleton_pb2_grpc.SkeletonServiceServicer):
         stream_info: skeleton_pb2.StreamInfo,
         status: Callable[[], skeleton_pb2.ServiceStatus],
         broadcaster: LatestBroadcaster[skeleton_pb2.SkeletonFrame],
+        event_broadcaster: LatestBroadcaster[skeleton_pb2.StreamEvent],
         reset_target: Callable[[], int],
         tracking_enabled: bool,
     ):
         self._stream_info = stream_info
         self._status = status
         self._broadcaster = broadcaster
+        self._event_broadcaster = event_broadcaster
         self._reset_target = reset_target
         self._tracking_enabled = tracking_enabled
 
@@ -62,6 +64,33 @@ class SkeletonGrpcServicer(skeleton_pb2_grpc.SkeletonServiceServicer):
         finally:
             if subscription is not None:
                 self._broadcaster.unsubscribe(subscription)
+
+    async def SubscribeEvents(self, request, context):  # noqa: N802
+        del request
+        subscription = None
+        try:
+            subscription = self._event_broadcaster.subscribe()
+        except TooManySubscribersError:
+            await context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "Maximum subscriber count reached",
+            )
+            return
+        except RuntimeError:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "Stream is shutting down")
+            return
+
+        try:
+            while True:
+                item = await subscription.queue.get()
+                if self._event_broadcaster.is_closed_item(item):
+                    return
+                yield item
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if subscription is not None:
+                self._event_broadcaster.unsubscribe(subscription)
 
     async def ResetTarget(self, request, context):  # noqa: N802
         del request

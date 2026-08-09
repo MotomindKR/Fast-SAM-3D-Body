@@ -94,6 +94,7 @@ class InferenceConfig(_StrictModel):
     mhr_model: Path = Path("checkpoints/sam-3d-body-dinov3/assets/mhr_model.pt")
     yolo_model: Path = Path("checkpoints/yolo/yolo11m-pose.engine")
     backbone_engine: Path | None = None
+    inference_mode: Literal["full", "body"] = "full"
     joint_set: Literal["teleop", "all"] = "teleop"
     smoothing_time_constant_ms: float = Field(default=35.0, ge=0.0)
     bbox_threshold: float = Field(default=0.5, ge=0.0, le=1.0)

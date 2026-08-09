@@ -33,7 +33,10 @@ class ServiceState:
         self._latest_frame_id = 0
         self._latest_timestamp_ns = 0
         self._tracking_state = "IDLE"
+        self._tracking_reason = "waiting_for_target"
+        self._active_track_id: int | None = None
         self._minimum_output_monotonic_ns = 0
+        self._minimum_source_timestamp_ns = -1
         self._terminal_failure = ""
 
     def set_ready(self, value: bool) -> None:
@@ -66,17 +69,39 @@ class ServiceState:
         with self._lock:
             if frame.output_monotonic_ns <= self._minimum_output_monotonic_ns:
                 return False
+            if frame.source_timestamp_ns <= self._minimum_source_timestamp_ns:
+                return False
             self._latest_frame_id = frame.frame_id
             self._latest_timestamp_ns = frame.source_timestamp_ns
             self._tracking_state = frame.tracking_state
+            if not self._tracking_reason or self._tracking_reason == "waiting_for_target":
+                self._tracking_reason = "pose_output"
+            self._active_track_id = (
+                int(frame.track_id) if frame.HasField("track_id") else None
+            )
             return True
+
+    def record_tracking(self, event: skeleton_pb2.TrackingStateEvent) -> None:
+        with self._lock:
+            self._tracking_state = event.state
+            self._tracking_reason = event.reason
+            self._active_track_id = (
+                int(event.track_id) if event.HasField("track_id") else None
+            )
+            if event.state not in ("ACQUIRED", "TRACKING", "REACQUIRED"):
+                self._minimum_source_timestamp_ns = max(
+                    self._minimum_source_timestamp_ns,
+                    int(event.source_timestamp_ns),
+                )
 
     def reset_tracking(self, output_cutoff_ns: int) -> None:
         with self._lock:
             self._minimum_output_monotonic_ns = max(
                 self._minimum_output_monotonic_ns, output_cutoff_ns
             )
-            self._tracking_state = "IDLE"
+            self._tracking_state = "UNLOCKED"
+            self._tracking_reason = "explicit_reset"
+            self._active_track_id = None
 
     def record_failure(self, error: BaseException) -> None:
         with self._lock:
@@ -105,7 +130,7 @@ class ServiceState:
             rectification_p95 = (
                 float(np.percentile(rectification, 95)) if len(rectification) else 0.0
             )
-            return skeleton_pb2.ServiceStatus(
+            status = skeleton_pb2.ServiceStatus(
                 ready=self._ready,
                 source_running=self._source_running,
                 inference_running=pipeline.is_running,
@@ -131,4 +156,8 @@ class ServiceState:
                     pipeline_metrics["latency_p95_ms"]
                 ),
                 terminal_failure=self._terminal_failure,
+                tracking_reason=self._tracking_reason,
             )
+            if self._active_track_id is not None:
+                status.active_track_id = self._active_track_id
+            return status

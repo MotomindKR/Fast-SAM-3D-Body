@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from .pipeline import SkeletonTeleopPipeline
+from .tracking import TargetSelection
 from .types import SkeletonFrame
 
 MODEL_IMAGE_SIZE_ALIGNMENT = 64
@@ -29,6 +30,7 @@ class TeleopConfig:
     mhr_model: str | Path = "checkpoints/sam-3d-body-dinov3/assets/mhr_model.pt"
     yolo_model: str | Path = "checkpoints/yolo/yolo11m-pose.engine"
     backbone_engine: str | Path | None = None
+    inference_mode: str = "full"
     joint_set: str = "teleop"
     smoothing_time_constant_ms: float = 35.0
     bbox_threshold: float = 0.5
@@ -50,6 +52,8 @@ class TeleopConfig:
             )
         if self.temporal_batch_size not in (1, 2, 3, 4):
             raise ValueError("temporal_batch_size must be 1, 2, 3, or 4")
+        if self.inference_mode not in ("full", "body"):
+            raise ValueError("inference_mode must be full or body")
         if self.joint_set not in ("teleop", "all"):
             raise ValueError("joint_set must be teleop or all")
         if self.person_selection not in ("strict", "track"):
@@ -112,7 +116,7 @@ def resolve_runtime_paths(config: TeleopConfig) -> RuntimePaths:
     if backbone is None:
         backbone = (
             default_batched_backbone_engine(config.image_size)
-            if config.temporal_batch_size > 1
+            if config.temporal_batch_size > 1 and config.inference_mode == "full"
             else default_backbone_engine(config.image_size)
         )
     return RuntimePaths(
@@ -196,6 +200,7 @@ def create_pipeline(
     *,
     config: TeleopConfig | None = None,
     on_skeleton: Callable[[SkeletonFrame], None] | None = None,
+    on_tracking_state: Callable[[TargetSelection, int], None] | None = None,
 ) -> SkeletonTeleopPipeline:
     """Build the optimized estimator and its timestamped-matrix pipeline."""
 
@@ -232,9 +237,11 @@ def create_pipeline(
         estimator=estimator,
         camera_intrinsics=camera_intrinsics,
         on_skeleton=on_skeleton,
+        on_tracking_state=on_tracking_state,
         joint_set=config.joint_set,
         smoothing_time_constant_ms=config.smoothing_time_constant_ms,
         bbox_threshold=config.bbox_threshold,
+        inference_mode=config.inference_mode,
         temporal_batch_size=config.temporal_batch_size,
         prefetch_detections=config.prefetch_detections,
         person_selection=config.person_selection,

@@ -274,6 +274,15 @@ class _FakeEstimator:
         ]
 
 
+class _RecordingEstimator(_FakeEstimator):
+    def __init__(self):
+        self.inference_types = []
+
+    def process_one_image(self, *_args, **kwargs):
+        self.inference_types.append(kwargs.get("inference_type"))
+        return super().process_one_image()
+
+
 class _FakeBatchEstimator(_FakeEstimator):
     def process_image_batch(self, images, **_kwargs):
         return [self.process_one_image()[0] for _ in images]
@@ -362,6 +371,56 @@ def test_pipeline_outputs_can_be_consumed_without_a_callback():
     assert outputs
     assert outputs[-1].frame_id == 4
     assert pipeline.wait_for_output(after_frame_id=-1, timeout_s=0).frame_id == 4
+
+
+def test_pipeline_forwards_body_only_inference_mode():
+    estimator = _RecordingEstimator()
+    pipeline = SkeletonTeleopPipeline(
+        estimator=estimator,
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        joint_set="all",
+        inference_mode="body",
+    )
+
+    assert pipeline.warmup(np.zeros((4, 4, 3), dtype=np.uint8), iterations=1)
+    _run_test_pipeline(pipeline, 1)
+
+    assert estimator.inference_types == ["body", "body"]
+
+
+def test_pipeline_reports_tracking_transitions_without_pose_output():
+    transitions = []
+    pipeline = SkeletonTeleopPipeline(
+        estimator=_FakePrefetchEstimator(),
+        camera_intrinsics=np.eye(3, dtype=np.float32),
+        joint_set="all",
+        person_selection="track",
+        target_max_gap_ms=750,
+        on_tracking_state=lambda selection, timestamp_ns: transitions.append(
+            (selection.state, selection.reason, timestamp_ns)
+        ),
+    )
+    image = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    pipeline._select_detection(_detections([[30, 10, 70, 90]]), image, 0)
+    pipeline._select_detection(_detections([]), image, 100_000_000)
+    pipeline._select_detection(_detections([]), image, 200_000_000)
+    pipeline._select_detection(_detections([]), image, 800_000_000)
+
+    assert transitions == [
+        ("ACQUIRED", "initial_target", 0),
+        ("OCCLUDED", "no_candidates", 100_000_000),
+        ("LOST", "lost_timeout", 800_000_000),
+    ]
+
+
+def test_pipeline_rejects_unknown_inference_mode():
+    with pytest.raises(ValueError, match="inference_mode"):
+        SkeletonTeleopPipeline(
+            estimator=_FakeEstimator(),
+            camera_intrinsics=np.eye(3, dtype=np.float32),
+            inference_mode="hands",
+        )
 
 
 def test_pipeline_surfaces_inference_failure():

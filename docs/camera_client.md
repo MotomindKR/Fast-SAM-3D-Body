@@ -108,6 +108,8 @@ elements below `confidence_threshold` are hidden.
 - Middle drag pans.
 - The mouse wheel zooms.
 - `R` restores the initial camera view.
+- `T` or the **Reset lost target** button calls `ResetTarget` after a terminal
+  `LOST` event. The control stays disabled in other tracking states.
 - `Q`, Escape, or closing the window shuts down all workers and GStreamer.
 
 The client reconnects to gRPC with capped exponential backoff. It obtains and
@@ -116,6 +118,13 @@ new `stream_instance_id` appears, and refuses malformed hierarchy or packed
 array shapes. A camera/GStreamer failure closes the client because the process
 can no longer fulfill its sending role; an unavailable inference service is
 nonfatal and remains visible as reconnecting status.
+
+The client prefers the combined `SubscribeEvents` stream. An `OCCLUDED`,
+`AMBIGUOUS`, `LOST`, or `UNLOCKED` event immediately clears the 3D pose and
+shows the tracking state, reason, track ID, and candidate count in the right
+pane. It falls back to the legacy skeleton-only `Subscribe` RPC when connected
+to an older service, in which case only the prior stale-pose timeout is
+available.
 
 The left and right panes show their independently newest values. The current
 protocol does not embed a shared sender frame ID in both RTP and gRPC, so this

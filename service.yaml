@@ -1,0 +1,66 @@
+schema_version: 1
+
+gstreamer:
+  # The sender must capture and encode the calibrated native 1280x720 mode.
+  # Bind the UDP port on the inference machine; firewall/NAT configuration is
+  # deployment-specific.
+  pipeline: >-
+    udpsrc port=5000
+    caps="application/x-rtp,media=(string)video,encoding-name=(string)H264,payload=(int)96,clock-rate=(int)90000" !
+    rtpjitterbuffer latency=25 drop-on-latency=true !
+    rtph264depay ! h264parse ! avdec_h264 max-threads=2 !
+    videoconvert !
+    video/x-raw,format=RGB,width=1280,height=720 !
+    appsink name=framesink
+  appsink_name: framesink
+  startup_timeout_s: 30
+  pull_timeout_ms: 1000
+
+camera:
+  model: opencv_fisheye
+  input_width: 1280
+  input_height: 720
+  # OpenCV 4.13 fisheye-KB4 calibration. RMS reprojection error: 0.273719 px.
+  # Distortion order below is k1, k2, k3, k4.
+  intrinsics:
+    fx: 605.587185313908
+    fy: 605.449475149597
+    cx: 600.141962667653
+    cy: 385.291914212951
+  distortion:
+    - -0.185157374031975
+    - 0.0216610758499397
+    - -0.00589858171461719
+    - 0.00155063969926106
+  rectification:
+    output_width: 1280
+    output_height: 720
+    balance: 0.0
+
+inference:
+  profile: balanced
+  inference_mode: body
+  image_size: 512
+  joint_set: teleop
+  # Stronger causal smoothing for teleoperation. At 30 FPS, 70 ms blends in
+  # about 38% of each new pose while still responding promptly to real motion.
+  smoothing_time_constant_ms: 70
+  bbox_threshold: 0.5
+  temporal_batch_size: 1
+  prefetch_detections: true
+  person_selection: track
+  target_init_strategy: center
+  target_max_gap_ms: 750
+  target_max_association_cost: 0.65
+  target_min_association_margin: 0.08
+
+grpc:
+  # Ports 50051-50053 are used by the local Bello services.
+  listen: 0.0.0.0:50055
+  max_clients: 8
+
+runtime:
+  warmup_iterations: 4
+  stats_interval_s: 2
+  shutdown_grace_s: 2
+  log_level: INFO

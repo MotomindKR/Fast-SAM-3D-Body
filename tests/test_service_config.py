@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 import pytest
+import yaml
 
 from fastsam_service.config import CameraConfig, ServiceConfig, load_service_config
 
@@ -85,6 +86,16 @@ def test_schema_rejects_unknown_keys() -> None:
                 },
             }
         )
+
+
+def test_service_accepts_body_only_inference() -> None:
+    document = yaml.safe_load(_document())
+    document["inference"] = {"inference_mode": "body"}
+
+    config = ServiceConfig.model_validate(document)
+
+    assert config.inference.inference_mode == "body"
+    assert config.inference.to_teleop_config().inference_mode == "body"
 
 
 @pytest.mark.parametrize(
