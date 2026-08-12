@@ -20,6 +20,10 @@ _ASSET_PATH_FIELDS = (
     "mhr_model",
     "yolo_model",
     "backbone_engine",
+    "smpl_converter_model",
+    "smpl_mapping",
+    "smpl_sample_indices",
+    "smplx_model",
 )
 
 
@@ -95,7 +99,16 @@ class InferenceConfig(_StrictModel):
     yolo_model: Path = Path("checkpoints/yolo/yolo11m-pose.engine")
     backbone_engine: Path | None = None
     inference_mode: Literal["full", "body"] = "full"
+    output_representation: Literal["mhr", "smplx_body_22"] = "smplx_body_22"
     joint_set: Literal["teleop", "all"] = "teleop"
+    smpl_converter_model: Path = Path(
+        "mhr2smpl/experiments/multiview_n30000_e500/best_model.pth"
+    )
+    smpl_mapping: Path = Path("mhr2smpl/data/mhr2smpl_mapping.npz")
+    smpl_sample_indices: Path = Path(
+        "mhr2smpl/experiments/multiview_n30000_e500/sample_idx.npy"
+    )
+    smplx_model: Path = Path("mhr2smpl/data/SMPLX_NEUTRAL.npz")
     smoothing_time_constant_ms: float = Field(default=35.0, ge=0.0)
     bbox_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     temporal_batch_size: Literal[1, 2, 3, 4] = 1
@@ -243,6 +256,15 @@ def validate_declared_files(config: ServiceConfig) -> None:
         "MHR model": runtime_paths.mhr_model,
         "YOLO model": runtime_paths.yolo_model,
     }
+    if config.inference.output_representation == "smplx_body_22":
+        required.update(
+            {
+                "MHR-to-SMPL converter": runtime_paths.smpl_converter_model,
+                "MHR-to-SMPL mapping": runtime_paths.smpl_mapping,
+                "SMPL vertex sample indices": runtime_paths.smpl_sample_indices,
+                "neutral SMPL-X model": runtime_paths.smplx_model,
+            }
+        )
     if (
         config.inference.temporal_batch_size > 1
         or config.inference.backbone_engine is not None

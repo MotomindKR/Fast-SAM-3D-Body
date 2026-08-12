@@ -18,7 +18,11 @@ from .config import LoadedServiceConfig, validate_declared_files
 from .grpc_server import SkeletonGrpcServicer, create_grpc_server
 from .gstreamer import GStreamerSource, MappedRGBFrame
 from .proto import skeleton_pb2
-from .protocol import skeleton_frame_message, stream_info_message, tracking_state_message
+from .protocol import (
+    skeleton_frame_message,
+    stream_info_message,
+    tracking_state_message,
+)
 from .rectification import CameraRectifier
 from .state import ServiceState
 
@@ -139,9 +143,7 @@ def _publish_if_current(
 ) -> None:
     if state.accept_output(message):
         broadcaster.publish_nowait(message)
-        event_broadcaster.publish_nowait(
-            skeleton_pb2.StreamEvent(skeleton=message)
-        )
+        event_broadcaster.publish_nowait(skeleton_pb2.StreamEvent(skeleton=message))
 
 
 def _publish_tracking(
@@ -155,9 +157,7 @@ def _publish_tracking(
         # Never serve a cached pose while the identity is unavailable.
         broadcaster.clear()
         event_broadcaster.clear()
-    event_broadcaster.publish_nowait(
-        skeleton_pb2.StreamEvent(tracking=message)
-    )
+    event_broadcaster.publish_nowait(skeleton_pb2.StreamEvent(tracking=message))
 
 
 async def _log_status(
@@ -173,12 +173,14 @@ async def _log_status(
             snapshot = status()
             logging.info(
                 "source=%.1f fps skeleton=%.1f fps rectify_p95=%.2f ms "
-                "pose_p95=%.2f ms latency_p95=%.2f ms overwritten=%d "
+                "pose_p95=%.2f ms conversion_p95=%.2f ms "
+                "latency_p95=%.2f ms overwritten=%d "
                 "grpc_drops=%d clients=%d",
                 snapshot.source_fps,
                 snapshot.skeleton_fps,
                 snapshot.rectification_p95_ms,
                 snapshot.pose_p95_ms,
+                snapshot.conversion_p95_ms,
                 snapshot.pipeline_latency_p95_ms,
                 snapshot.pipeline_overwritten_frames,
                 snapshot.grpc_delivery_drops,
@@ -196,9 +198,7 @@ async def run_service(loaded: LoadedServiceConfig) -> None:
     source = GStreamerSource(config.gstreamer, config.camera)
     pipeline = None
     server = None
-    broadcaster = LatestBroadcaster[skeleton_pb2.SkeletonFrame](
-        config.grpc.max_clients
-    )
+    broadcaster = LatestBroadcaster[skeleton_pb2.SkeletonFrame](config.grpc.max_clients)
     event_broadcaster = LatestBroadcaster[skeleton_pb2.StreamEvent](
         config.grpc.max_clients
     )
@@ -214,9 +214,7 @@ async def run_service(loaded: LoadedServiceConfig) -> None:
     installed_signals: list[signal.Signals] = []
     stream_instance_id = str(uuid.uuid4())
 
-    def on_tracking_state(
-        selection: TargetSelection, source_timestamp_ns: int
-    ) -> None:
+    def on_tracking_state(selection: TargetSelection, source_timestamp_ns: int) -> None:
         message = tracking_state_message(
             selection,
             stream_instance_id=stream_instance_id,

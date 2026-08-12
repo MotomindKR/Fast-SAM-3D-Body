@@ -143,6 +143,7 @@ class SkeletonTeleopPipeline:
         on_skeleton: Callable[[SkeletonFrame], None] | None = None,
         on_tracking_state: Callable[[TargetSelection, int], None] | None = None,
         joint_set: str = "teleop",
+        skeleton_adapter=None,
         smoothing_time_constant_ms: float = 35.0,
         bbox_threshold: float = 0.5,
         hand_box_source: str = "yolo_pose",
@@ -174,9 +175,10 @@ class SkeletonTeleopPipeline:
                 f"camera_intrinsics must be (3,3) or (1,3,3), got {self.camera_intrinsics.shape}"
             )
 
-        self.adapter = MHRSkeletonAdapter(
+        self.adapter = skeleton_adapter or MHRSkeletonAdapter(
             estimator.mhr_joint_names, estimator.mhr_joint_parents, joint_set
         )
+        self.estimator_output_type = self.adapter.estimator_output_type
         self.filter = CausalSkeletonFilter(smoothing_time_constant_ms)
         self.bbox_threshold = bbox_threshold
         self.hand_box_source = hand_box_source
@@ -395,6 +397,7 @@ class SkeletonTeleopPipeline:
         with self._target_control_lock:
             self.target_tracker.reset()
             self.filter.reset()
+            self.adapter.reset()
             self._last_filter_track_id = None
             self._last_tracking_notification = None
 
@@ -436,6 +439,7 @@ class SkeletonTeleopPipeline:
                     bbox_thr=self.bbox_threshold,
                     hand_box_source=self.hand_box_source,
                     inference_type=self.inference_mode,
+                    output_type=self.estimator_output_type,
                 )
             elif self.temporal_batch_size == 1:
                 outputs = self.estimator.process_one_image(
@@ -444,7 +448,7 @@ class SkeletonTeleopPipeline:
                     bbox_thr=self.bbox_threshold,
                     hand_box_source=self.hand_box_source,
                     inference_type=self.inference_mode,
-                    output_type="skeleton",
+                    output_type=self.estimator_output_type,
                     require_single_person=self.strict_single_person,
                 )
             else:
@@ -455,6 +459,7 @@ class SkeletonTeleopPipeline:
                     bbox_thr=self.bbox_threshold,
                     hand_box_source=self.hand_box_source,
                     inference_type=self.inference_mode,
+                    output_type=self.estimator_output_type,
                 )
             if (
                 self.temporal_batch_size == 1
@@ -467,6 +472,17 @@ class SkeletonTeleopPipeline:
                         key=lambda output: float(output.get("person_confidence", 0.0)),
                     )
                 ]
+            for index, raw in enumerate(outputs):
+                now_ns = time.perf_counter_ns()
+                self.adapter.convert(
+                    raw,
+                    frame_id=index,
+                    source_timestamp_ns=index,
+                    submit_monotonic_ns=now_ns,
+                    output_monotonic_ns=now_ns,
+                    inference_ms=0.0,
+                )
+        self.adapter.reset()
         return len(outputs) == self.temporal_batch_size
 
     def _detection_loop(self) -> None:
@@ -609,6 +625,7 @@ class SkeletonTeleopPipeline:
                         bbox_thr=self.bbox_threshold,
                         hand_box_source=self.hand_box_source,
                         inference_type=self.inference_mode,
+                        output_type=self.estimator_output_type,
                     )
                 elif self.temporal_batch_size == 1:
                     outputs = self.estimator.process_one_image(
@@ -617,7 +634,7 @@ class SkeletonTeleopPipeline:
                         bbox_thr=self.bbox_threshold,
                         hand_box_source=self.hand_box_source,
                         inference_type=self.inference_mode,
-                        output_type="skeleton",
+                        output_type=self.estimator_output_type,
                         require_single_person=self.strict_single_person,
                     )
                 else:
@@ -627,6 +644,7 @@ class SkeletonTeleopPipeline:
                         bbox_thr=self.bbox_threshold,
                         hand_box_source=self.hand_box_source,
                         inference_type=self.inference_mode,
+                        output_type=self.estimator_output_type,
                     )
                 inference_end_ns = time.perf_counter_ns()
                 inference_ms = (inference_end_ns - inference_start_ns) / 1e6
@@ -752,6 +770,7 @@ class SkeletonTeleopPipeline:
                             )
                             if self._last_filter_track_id != target_selection.track_id:
                                 self.filter.reset()
+                                self.adapter.reset()
                                 self._last_filter_track_id = target_selection.track_id
                         skeleton = self.filter.update(skeleton)
                         skeleton = replace(
@@ -761,6 +780,7 @@ class SkeletonTeleopPipeline:
                         pose_ms=pose_ms,
                         queue_ms=queue_times_ms[index],
                         latency_ms=skeleton.latency_ms,
+                        conversion_ms=skeleton.conversion_ms,
                     )
                     with self._output_condition:
                         self._latest_output = skeleton

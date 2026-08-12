@@ -121,7 +121,8 @@ default.
 
 For a standalone deployment process, `fastsam3dbody-serve` instead owns one
 user-configured GStreamer source, rectifies raw pinhole or fisheye frames using
-the supplied calibration, and streams skeletal-only results over gRPC. It uses
+the supplied calibration, converts MHR output into a 22-joint SMPL-X body
+hierarchy, and streams only those joints over gRPC. It uses
 prebuilt GStreamer/PyGObject packages from Nix and does not require an OpenCV
 rebuild. See [the GStreamer/gRPC service guide](docs/gstreamer_grpc_service.md)
 and [`examples/service.pinhole.yaml`](examples/service.pinhole.yaml).

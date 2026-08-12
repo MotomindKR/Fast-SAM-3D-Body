@@ -8,7 +8,7 @@ import numpy as np
 
 @dataclass(frozen=True, slots=True)
 class SkeletonFrame:
-    """One timestamped native-MHR skeletal estimate.
+    """One timestamped skeletal estimate.
 
     Positions use meters. Quaternions use xyzw component order. The default
     coordinate frame is OpenCV camera space: +x right, +y down, +z forward.
@@ -31,7 +31,11 @@ class SkeletonFrame:
     detection_ms: float | None = None
     queue_ms: float | None = None
     pose_ms: float | None = None
+    conversion_ms: float | None = None
     coordinate_frame: str = "camera_opencv"
+    body_representation: str = "mhr"
+    global_quaternion_semantics: str = "mhr_joint_frame_to_camera"
+    local_quaternion_semantics: str = "joint_to_output_parent"
     tracking_state: str = "TRACKING"
     track_id: int | None = None
     association_confidence: float | None = None
@@ -66,8 +70,9 @@ class SkeletonFrame:
             "output_monotonic_ns": self.output_monotonic_ns,
             "coordinate_frame": self.coordinate_frame,
             "quaternion_order": "xyzw",
-            "global_quaternion_semantics": "mhr_joint_frame_to_camera",
-            "local_quaternion_semantics": "joint_to_output_parent",
+            "body_representation": self.body_representation,
+            "global_quaternion_semantics": self.global_quaternion_semantics,
+            "local_quaternion_semantics": self.local_quaternion_semantics,
             "position_units": "meters",
             "joint_count": len(self.joint_names),
             "joint_names": list(self.joint_names),
@@ -83,5 +88,6 @@ class SkeletonFrame:
             "detection_ms": self.detection_ms,
             "queue_ms": self.queue_ms,
             "pose_ms": self.pose_ms,
+            "conversion_ms": self.conversion_ms,
             "latency_ms": self.latency_ms,
         }

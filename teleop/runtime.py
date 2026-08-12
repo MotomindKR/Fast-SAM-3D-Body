@@ -31,7 +31,16 @@ class TeleopConfig:
     yolo_model: str | Path = "checkpoints/yolo/yolo11m-pose.engine"
     backbone_engine: str | Path | None = None
     inference_mode: str = "full"
+    output_representation: str = "mhr"
     joint_set: str = "teleop"
+    smpl_converter_model: str | Path = (
+        "mhr2smpl/experiments/multiview_n30000_e500/best_model.pth"
+    )
+    smpl_mapping: str | Path = "mhr2smpl/data/mhr2smpl_mapping.npz"
+    smpl_sample_indices: str | Path = (
+        "mhr2smpl/experiments/multiview_n30000_e500/sample_idx.npy"
+    )
+    smplx_model: str | Path = "mhr2smpl/data/SMPLX_NEUTRAL.npz"
     smoothing_time_constant_ms: float = 35.0
     bbox_threshold: float = 0.5
     temporal_batch_size: int = 1
@@ -54,6 +63,8 @@ class TeleopConfig:
             raise ValueError("temporal_batch_size must be 1, 2, 3, or 4")
         if self.inference_mode not in ("full", "body"):
             raise ValueError("inference_mode must be full or body")
+        if self.output_representation not in ("mhr", "smplx_body_22"):
+            raise ValueError("output_representation must be mhr or smplx_body_22")
         if self.joint_set not in ("teleop", "all"):
             raise ValueError("joint_set must be teleop or all")
         if self.person_selection not in ("strict", "track"):
@@ -81,6 +92,10 @@ class RuntimePaths:
     mhr_model: Path
     yolo_model: Path
     backbone_engine: Path
+    smpl_converter_model: Path
+    smpl_mapping: Path
+    smpl_sample_indices: Path
+    smplx_model: Path
 
 
 def default_backbone_engine(image_size: int) -> str:
@@ -125,6 +140,10 @@ def resolve_runtime_paths(config: TeleopConfig) -> RuntimePaths:
         mhr_model=_resolve_path(config.mhr_model, root),
         yolo_model=_resolve_path(config.yolo_model, root),
         backbone_engine=_resolve_path(backbone, root),
+        smpl_converter_model=_resolve_path(config.smpl_converter_model, root),
+        smpl_mapping=_resolve_path(config.smpl_mapping, root),
+        smpl_sample_indices=_resolve_path(config.smpl_sample_indices, root),
+        smplx_model=_resolve_path(config.smplx_model, root),
     )
 
 
@@ -218,6 +237,15 @@ def create_pipeline(
     ):
         if not path.is_file():
             raise FileNotFoundError(f"Missing {label}: {path}")
+    if config.output_representation == "smplx_body_22":
+        for label, path in (
+            ("MHR-to-SMPL converter", paths.smpl_converter_model),
+            ("MHR-to-SMPL mapping", paths.smpl_mapping),
+            ("SMPL vertex sample indices", paths.smpl_sample_indices),
+            ("neutral SMPL-X model", paths.smplx_model),
+        ):
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing {label}: {path}")
 
     configure_profile(config.profile, config.image_size, paths.backbone_engine)
     logging.getLogger("sam_3d_body.utils.checkpoint").setLevel(logging.ERROR)
@@ -233,12 +261,24 @@ def create_pipeline(
         yolo_model_path=str(paths.yolo_model),
         enable_fov_estimator=False,
     )
+    skeleton_adapter = None
+    if config.output_representation == "smplx_body_22":
+        from .smpl import MHR2SMPLXBodyAdapter
+
+        skeleton_adapter = MHR2SMPLXBodyAdapter(
+            estimator.mhr_joint_names,
+            converter_model_path=paths.smpl_converter_model,
+            mapping_path=paths.smpl_mapping,
+            sample_indices_path=paths.smpl_sample_indices,
+            smplx_model_path=paths.smplx_model,
+        )
     return SkeletonTeleopPipeline(
         estimator=estimator,
         camera_intrinsics=camera_intrinsics,
         on_skeleton=on_skeleton,
         on_tracking_state=on_tracking_state,
         joint_set=config.joint_set,
+        skeleton_adapter=skeleton_adapter,
         smoothing_time_constant_ms=config.smoothing_time_constant_ms,
         bbox_threshold=config.bbox_threshold,
         inference_mode=config.inference_mode,

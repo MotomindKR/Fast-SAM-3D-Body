@@ -144,6 +144,7 @@ def test_skeleton_proto_flattens_arrays_and_preserves_optional_fields() -> None:
         detection_ms=2.0,
         queue_ms=None,
         pose_ms=6.0,
+        conversion_ms=1.2,
         track_id=3,
         association_confidence=0.9,
         target_age_frames=4,
@@ -153,6 +154,7 @@ def test_skeleton_proto_flattens_arrays_and_preserves_optional_fields() -> None:
 
     assert list(message.root_translation) == pytest.approx([1, 2, 3])
     assert len(message.joint_positions) == joint_count * 3
+    assert message.conversion_ms == pytest.approx(1.2)
     assert len(message.local_joint_quaternions) == joint_count * 4
     assert message.HasField("track_id")
     assert not message.HasField("queue_ms")

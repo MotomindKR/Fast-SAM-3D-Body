@@ -21,6 +21,8 @@ class SkeletonStreamInfo:
     inference_profile: str
     inference_mode: str
     joint_set: str
+    body_representation: str
+    converter: str
 
     @property
     def joint_count(self) -> int:
@@ -35,12 +37,15 @@ class SkeletonSnapshot:
     output_monotonic_ns: int
     root_translation: np.ndarray
     joint_positions: np.ndarray
+    local_joint_quaternions: np.ndarray
+    global_joint_quaternions: np.ndarray
     joint_confidence: np.ndarray
     tracking_confidence: float
     tracking_state: str
     track_id: int | None
     pipeline_latency_ms: float
     rectification_ms: float
+    conversion_ms: float | None
     received_monotonic_ns: int
 
 
@@ -127,6 +132,12 @@ def parse_stream_info(message: skeleton_pb2.StreamInfo) -> SkeletonStreamInfo:
         raise ValueError(
             f"Unsupported quaternion order {message.quaternion_order!r}; expected 'xyzw'"
         )
+    if message.body_representation != "smplx_body_22":
+        representation = message.body_representation or "legacy_mhr"
+        raise ValueError(
+            "Unsupported body representation "
+            f"{representation!r}; expected 'smplx_body_22'"
+        )
     # The field was added to schema v1 after the original full-only service.
     # An absent proto3 string from an older server therefore means "full".
     inference_mode = message.inference_mode or "full"
@@ -146,6 +157,8 @@ def parse_stream_info(message: skeleton_pb2.StreamInfo) -> SkeletonStreamInfo:
         inference_profile=message.inference_profile,
         inference_mode=inference_mode,
         joint_set=message.joint_set,
+        body_representation=message.body_representation,
+        converter=message.converter,
     )
 
 
@@ -165,12 +178,12 @@ def parse_skeleton_frame(
     )
     # Validate arrays not consumed by this viewer as well, so a schema mismatch
     # fails clearly instead of silently rendering misleading geometry.
-    _immutable_array(
+    local_quaternions = _immutable_array(
         message.local_joint_quaternions,
         np.dtype(np.float32),
         (joint_count, 4),
     )
-    _immutable_array(
+    global_quaternions = _immutable_array(
         message.global_joint_quaternions,
         np.dtype(np.float32),
         (joint_count, 4),
@@ -178,10 +191,13 @@ def parse_skeleton_frame(
     tracking_confidence = float(message.tracking_confidence)
     pipeline_latency_ms = float(message.pipeline_latency_ms)
     rectification_ms = float(message.rectification_ms)
-    if not all(
-        math.isfinite(value)
-        for value in (tracking_confidence, pipeline_latency_ms, rectification_ms)
-    ):
+    conversion_ms = (
+        float(message.conversion_ms) if message.HasField("conversion_ms") else None
+    )
+    scalar_values = [tracking_confidence, pipeline_latency_ms, rectification_ms]
+    if conversion_ms is not None:
+        scalar_values.append(conversion_ms)
+    if not all(math.isfinite(value) for value in scalar_values):
         raise ValueError("Skeleton frame contains non-finite scalar values")
     return SkeletonSnapshot(
         stream_instance_id=info.stream_instance_id,
@@ -190,12 +206,15 @@ def parse_skeleton_frame(
         output_monotonic_ns=int(message.output_monotonic_ns),
         root_translation=root_translation,
         joint_positions=positions,
+        local_joint_quaternions=local_quaternions,
+        global_joint_quaternions=global_quaternions,
         joint_confidence=confidence,
         tracking_confidence=tracking_confidence,
         tracking_state=message.tracking_state,
         track_id=int(message.track_id) if message.HasField("track_id") else None,
         pipeline_latency_ms=pipeline_latency_ms,
         rectification_ms=rectification_ms,
+        conversion_ms=conversion_ms,
         received_monotonic_ns=time.monotonic_ns(),
     )
 

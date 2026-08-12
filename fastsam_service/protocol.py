@@ -52,6 +52,8 @@ def skeleton_frame_message(
         message.queue_ms = frame.queue_ms
     if frame.pose_ms is not None:
         message.pose_ms = frame.pose_ms
+    if frame.conversion_ms is not None:
+        message.conversion_ms = frame.conversion_ms
     return message
 
 
@@ -68,9 +70,7 @@ def tracking_state_message(
         stream_instance_id=stream_instance_id,
         source_timestamp_ns=source_timestamp_ns,
         event_monotonic_ns=(
-            time.perf_counter_ns()
-            if event_monotonic_ns is None
-            else event_monotonic_ns
+            time.perf_counter_ns() if event_monotonic_ns is None else event_monotonic_ns
         ),
         state=selection.state,
         target_age_frames=selection.target_age_frames,
@@ -115,13 +115,19 @@ def stream_info_message(
         root_index=adapter.root_index,
         coordinate_frame="camera_opencv",
         quaternion_order="xyzw",
-        global_quaternion_semantics="mhr_joint_frame_to_camera",
-        local_quaternion_semantics="joint_to_output_parent",
+        global_quaternion_semantics=adapter.global_quaternion_semantics,
+        local_quaternion_semantics=adapter.local_quaternion_semantics,
         position_units="meters",
         inference_profile=config.inference.profile,
-        joint_set=config.inference.joint_set,
+        joint_set=adapter.joint_set,
         camera=camera,
         inference_mode=config.inference.inference_mode,
+        body_representation=adapter.body_representation,
+        converter=(
+            "learned_mhr2smpl_multiview_single_view"
+            if adapter.body_representation == "smplx_body_22"
+            else "native"
+        ),
     )
 
 

@@ -100,11 +100,16 @@ package = true
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["fastsam_client*", "fastsam_service*", "teleop*", "sam_3d_body*", "mocap*", "tools*"]
+include = ["fastsam_client*", "fastsam_service*", "teleop*", "sam_3d_body*", "mocap*", "mhr2smpl*", "tools*"]
 namespaces = false
 
 [tool.setuptools.package-data]
 "fastsam_service.proto" = ["*.proto"]
+"mhr2smpl" = [
+  "data/mhr2smpl_mapping.npz",
+  "experiments/multiview_n30000_e500/best_model.pth",
+  "experiments/multiview_n30000_e500/sample_idx.npy",
+]
 
 [tool.uv.extra-build-dependencies]
 chumpy = ["pip", "setuptools"]

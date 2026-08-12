@@ -23,3 +23,7 @@ checkpoints/**/LICENSE
 checkpoints/**/README.md
 
 /output*/
+
+# Licensed body-model assets must be supplied locally by each user.
+mhr2smpl/data/SMPLX_*.npz
+mhr2smpl/data/SMPL_*.pkl

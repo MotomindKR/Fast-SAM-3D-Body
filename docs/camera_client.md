@@ -136,7 +136,9 @@ elements below `confidence_threshold` are hidden.
 The client reconnects to gRPC with capped exponential backoff. It obtains and
 validates `GetStreamInfo` after each reconnection, clears stale geometry when a
 new `stream_instance_id` appears, and refuses malformed hierarchy or packed
-array shapes. A camera/GStreamer failure closes the client because the process
+array shapes. It also requires `body_representation: smplx_body_22`, preventing
+an older MHR stream from being rendered under the wrong joint semantics. A
+camera/GStreamer failure closes the client because the process
 can no longer fulfill its sending role; an unavailable inference service is
 nonfatal and remains visible as reconnecting status.
 

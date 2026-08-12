@@ -42,6 +42,8 @@ message StreamInfo {
   string joint_set = 13;
   CameraCalibration camera = 14;
   string inference_mode = 15;
+  string body_representation = 16;
+  string converter = 17;
 }
 
 message SkeletonFrame {
@@ -64,6 +66,7 @@ message SkeletonFrame {
   optional float pose_ms = 17;
   float pipeline_latency_ms = 18;
   float rectification_ms = 19;
+  optional float conversion_ms = 20;
 }
 
 message TrackingStateEvent {
@@ -113,6 +116,7 @@ message ServiceStatus {
   uint32 grpc_subscribers = 25;
   string tracking_reason = 26;
   optional uint64 active_track_id = 27;
+  double conversion_p95_ms = 28;
 }
 
 message ResetTargetResponse {

@@ -152,6 +152,14 @@ def _joint_confidence(
 class MHRSkeletonAdapter:
     """Convert estimator tensors into a named teleoperation skeleton."""
 
+    body_representation = "mhr"
+    global_quaternion_semantics = "mhr_joint_frame_to_camera"
+    local_quaternion_semantics = "joint_to_output_parent"
+    estimator_output_type = "skeleton"
+
+    def reset(self) -> None:
+        """Reset adapter temporal state (the native adapter is stateless)."""
+
     def __init__(
         self,
         joint_names: Sequence[str],
@@ -183,6 +191,7 @@ class MHRSkeletonAdapter:
             [name_to_index[name] for name in selected_names], dtype=np.int64
         )
         self.joint_names = tuple(selected_names)
+        self.joint_set = joint_set if isinstance(joint_set, str) else "custom"
         self.joint_parents = _selected_parents(
             self.selected_indices, self.native_joint_parents
         )

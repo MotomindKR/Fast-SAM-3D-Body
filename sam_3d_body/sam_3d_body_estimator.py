@@ -280,10 +280,11 @@ class SAM3DBodyEstimator:
             output_type:
                 - full: preserve the original mesh-oriented result dictionary
                 - skeleton: return only native MHR joints and tracking metadata
+                - smpl: return only tensors needed by learned MHR-to-SMPL conversion
             require_single_person: Return before model inference unless exactly
                 one person was detected. Intended for identity-safe teleoperation.
         """
-        if output_type not in {"full", "skeleton"}:
+        if output_type not in {"full", "skeleton", "smpl"}:
             raise ValueError(f"Unsupported output_type: {output_type}")
 
         process_total_start = time.time()
@@ -536,13 +537,16 @@ class SAM3DBodyEstimator:
 
         t0 = time.time()
         out = pose_output["mhr"]
-        if output_type == "skeleton":
-            joint_positions = out["pred_joint_coords"] + out["pred_cam_t"][:, None, :]
-            joint_positions = joint_positions.detach().cpu().numpy()
-            joint_global_rotations = out["joint_global_rots"].detach().cpu().numpy()
-            root_translation = out["pred_cam_t"].detach().cpu().numpy()
-            root_rotation = out["global_rot"].detach().cpu().numpy()
+        if output_type in {"skeleton", "smpl"}:
+            joint_positions_tensor = (
+                out["pred_joint_coords"] + out["pred_cam_t"][:, None, :]
+            )
             batch_boxes = batch["bbox"][0].detach().cpu().numpy()
+            if output_type == "skeleton":
+                joint_positions = joint_positions_tensor.detach().cpu().numpy()
+                joint_global_rotations = out["joint_global_rots"].detach().cpu().numpy()
+                root_translation = out["pred_cam_t"].detach().cpu().numpy()
+                root_rotation = out["global_rot"].detach().cpu().numpy()
 
             all_out = []
             for idx in range(batch["img"].shape[1]):
@@ -557,20 +561,39 @@ class SAM3DBodyEstimator:
                         yolo_pose_keypoints[idx, :, 2], dtype=np.float32
                     )
 
-                all_out.append(
-                    {
-                        "bbox": batch_boxes[idx],
-                        "root_translation": root_translation[idx],
-                        "root_rotation_euler": root_rotation[idx],
-                        "joint_positions": joint_positions[idx],
-                        "joint_global_rotations": joint_global_rotations[idx],
-                        "person_confidence": person_confidence,
-                        "detector_keypoint_confidence": keypoint_confidence,
-                    }
-                )
+                result = {
+                    "bbox": batch_boxes[idx],
+                    "person_confidence": person_confidence,
+                    "detector_keypoint_confidence": keypoint_confidence,
+                }
+                if output_type == "skeleton":
+                    result.update(
+                        {
+                            "root_translation": root_translation[idx],
+                            "root_rotation_euler": root_rotation[idx],
+                            "joint_positions": joint_positions[idx],
+                            "joint_global_rotations": joint_global_rotations[idx],
+                        }
+                    )
+                else:
+                    # Keep the geometry on its current device. The learned
+                    # converter consumes it immediately and transfers only 22
+                    # final joints to the CPU.
+                    result.update(
+                        {
+                            "pred_vertices": out["pred_vertices"][idx],
+                            "pred_cam_t": out["pred_cam_t"][idx],
+                            "joint_positions": joint_positions_tensor[idx],
+                        }
+                    )
+                all_out.append(result)
 
-            print(f"        [process_one_image] skeleton_output: {time.time() - t0:.4f}s")
-            print(f"      [process_one_image] TOTAL: {time.time() - process_total_start:.4f}s")
+            print(
+                f"        [process_one_image] {output_type}_output: {time.time() - t0:.4f}s"
+            )
+            print(
+                f"      [process_one_image] TOTAL: {time.time() - process_total_start:.4f}s"
+            )
             return all_out
 
         out = recursive_to(out, "cpu")
@@ -651,7 +674,7 @@ class SAM3DBodyEstimator:
             image_batch = images
         else:
             image_batch = np.stack(images, axis=0)
-        kwargs["output_type"] = "skeleton"
+        kwargs.setdefault("output_type", "skeleton")
         kwargs["require_single_person"] = True
         return self.process_one_image(
             image_batch, detection_results=detection_results, **kwargs

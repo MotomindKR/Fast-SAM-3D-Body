@@ -90,10 +90,12 @@ class SkeletonSubscriber:
                 self.state.begin_stream(info)
                 self.state.set_grpc_state(
                     "connected",
-                    f"{self.config.target} · {info.inference_profile}/{info.inference_mode}",
+                    f"{self.config.target} · {info.body_representation} · "
+                    f"{info.inference_profile}/{info.inference_mode}",
                 )
                 logging.info(
-                    "Connected to skeleton stream %s (%d joints)",
+                    "Connected to %s skeleton stream %s (%d joints)",
+                    info.body_representation,
                     info.stream_instance_id,
                     info.joint_count,
                 )

@@ -17,11 +17,16 @@ def main() -> None:
     with grpc.insecure_channel(args.target) as channel:
         stub = skeleton_pb2_grpc.SkeletonServiceStub(channel)
         info = stub.GetStreamInfo(empty_pb2.Empty())
+        if info.body_representation != "smplx_body_22":
+            raise RuntimeError(
+                f"Expected smplx_body_22, got {info.body_representation!r}"
+            )
         joint_count = len(info.joint_names)
         print(
             f"instance={info.stream_instance_id} joints={joint_count} "
             f"camera={info.camera.output_width}x{info.camera.output_height} "
-            f"inference={info.inference_profile}/{info.inference_mode}"
+            f"inference={info.inference_profile}/{info.inference_mode} "
+            f"representation={info.body_representation}"
         )
         for event in stub.SubscribeEvents(skeleton_pb2.SubscribeRequest()):
             event_type = event.WhichOneof("event")

@@ -37,7 +37,9 @@ def _info(instance_id: str = "test-stream") -> skeleton_pb2.StreamInfo:
         position_units="meters",
         inference_profile="balanced",
         inference_mode="body",
-        joint_set="teleop",
+        joint_set="body",
+        body_representation="smplx_body_22",
+        converter="learned_mhr2smpl_multiview_single_view",
     )
 
 
@@ -65,8 +67,11 @@ def test_client_protocol_validates_and_reshapes_stream() -> None:
 
     assert info.joint_count == 3
     assert info.inference_mode == "body"
+    assert info.body_representation == "smplx_body_22"
     assert info.joint_parents.tolist() == [-1, 0, 1]
     assert frame.joint_positions.shape == (3, 3)
+    assert frame.local_joint_quaternions.shape == (3, 4)
+    assert frame.global_joint_quaternions.shape == (3, 4)
     assert frame.joint_confidence.tolist() == pytest.approx([0.9, 0.8, 0.7])
     assert frame.track_id == 2
     assert not frame.joint_positions.flags.writeable
@@ -118,9 +123,7 @@ def test_tracking_event_clears_client_pose_and_preserves_reason() -> None:
     assert snapshot.tracking is not None
     assert snapshot.tracking.state == "LOST"
     assert snapshot.tracking.reason == "lost_timeout"
-    parsed = parse_stream_event(
-        skeleton_pb2.StreamEvent(tracking=event), info
-    )
+    parsed = parse_stream_event(skeleton_pb2.StreamEvent(tracking=event), info)
     assert parsed.state == tracking.state
     assert parsed.reason == tracking.reason
 

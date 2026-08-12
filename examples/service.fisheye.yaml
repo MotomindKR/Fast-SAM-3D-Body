@@ -27,6 +27,7 @@ camera:
 inference:
   profile: balanced
   inference_mode: full
+  output_representation: smplx_body_22
   prefetch_detections: true
   person_selection: track
 

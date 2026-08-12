@@ -74,7 +74,10 @@ class ServiceState:
             self._latest_frame_id = frame.frame_id
             self._latest_timestamp_ns = frame.source_timestamp_ns
             self._tracking_state = frame.tracking_state
-            if not self._tracking_reason or self._tracking_reason == "waiting_for_target":
+            if (
+                not self._tracking_reason
+                or self._tracking_reason == "waiting_for_target"
+            ):
                 self._tracking_reason = "pose_output"
             self._active_track_id = (
                 int(frame.track_id) if frame.HasField("track_id") else None
@@ -152,6 +155,7 @@ class ServiceState:
                 detection_p95_ms=finite_or_zero(pipeline_metrics["detection_p95_ms"]),
                 queue_p95_ms=finite_or_zero(pipeline_metrics["queue_p95_ms"]),
                 pose_p95_ms=finite_or_zero(pipeline_metrics["pose_p95_ms"]),
+                conversion_p95_ms=finite_or_zero(pipeline_metrics["conversion_p95_ms"]),
                 pipeline_latency_p95_ms=finite_or_zero(
                     pipeline_metrics["latency_p95_ms"]
                 ),

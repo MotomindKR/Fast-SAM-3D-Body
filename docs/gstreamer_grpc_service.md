@@ -2,9 +2,10 @@
 
 `fastsam3dbody-serve` is the process-oriented deployment wrapper. It accepts
 one raw video stream through a user-supplied GStreamer graph, rectifies every
-frame with the supplied calibration, runs skeletal-only inference, and serves
-the latest results to gRPC subscribers. It does not construct or transmit a
-mesh, SMPL/SMPL-X parameters, video, or ZMQ messages.
+frame with the supplied calibration, runs body inference, converts the result
+to the standard 22-joint SMPL-X body hierarchy, and serves the latest joints to
+gRPC subscribers. It does not transmit a mesh, SMPL/SMPL-X parameters, video,
+or ZMQ messages.
 
 The existing `teleop` package remains the transport-free API for applications
 that want to supply timestamped NumPy matrices directly.
@@ -38,6 +39,19 @@ Default checkpoint paths resolve from this source checkout, matching the core
 path-dependency behavior. A wheel installed without the checkout's local model
 assets must set `inference.repository_root` or explicit absolute artifact paths.
 
+The learned MHR-to-SMPL weights and public surface map are included. The
+licensed neutral SMPL-X model is not. Put your downloaded model at the default
+location (a symlink is fine):
+
+```bash
+ln -s /absolute/path/to/SMPLX_NEUTRAL.npz \
+  mhr2smpl/data/SMPLX_NEUTRAL.npz
+```
+
+Alternatively set `inference.smplx_model` to an absolute path in YAML. Only its
+template and shape-dependent joint regressor are loaded; no SMPL-X mesh is
+created from that model at runtime.
+
 The complete GStreamer graph is configured as a YAML block scalar. It must
 finish at the configured named `appsink` and negotiate
 `video/x-raw,format=RGB` at exactly `camera.input_width` by
@@ -54,10 +68,12 @@ CPU remap.
 
 Set `inference.inference_mode` to `full` for body plus refined hands, or `body`
 to skip both hand crops, the hand decoder, hand/body fusion, and hand-derived
-refinement. Body-only mode still emits the configured skeletal `joint_set`
-from the body decoder's coarse full-skeleton prediction. It is therefore a
-model fidelity/performance choice, while `joint_set` only controls which
-already-predicted joints are serialized. The active mode is reported by
+refinement. The default `output_representation: smplx_body_22` then runs the
+repository's learned MHR-to-SMPL converter and lightweight SMPL-X forward
+kinematics. It emits pelvis, spine, legs, neck/head, shoulders, elbows, and
+wrists; fingers and mesh vertices are not sent. The learned network was trained
+for SMPL pose and shape, while the compatible 22-joint body chain is evaluated
+on SMPL-X. The active mode and exact representation are reported by
 `GetStreamInfo`.
 
 String values support `${ENVIRONMENT_VARIABLE}` expansion after safe YAML
@@ -98,9 +114,9 @@ The versioned protobuf source is
 [`fastsam_service/proto/skeleton.proto`](../fastsam_service/proto/skeleton.proto).
 The service exposes:
 
-- `GetStreamInfo`: invariant joint names/parents, conventions, raw calibration,
-  rectified K-prime, profile, inference mode, config hash, and process instance
-  ID.
+- `GetStreamInfo`: invariant joint names/parents, `body_representation`,
+  converter identity, conventions, raw calibration, rectified K-prime, profile,
+  inference mode, config hash, and process instance ID.
 - `SubscribeEvents`: the recommended stream. Its `StreamEvent` oneof carries
   either a skeleton or an explicit tracking transition with state, reason,
   track ID, candidate count, and source timestamp. No fabricated pose is sent
@@ -132,8 +148,10 @@ Joint positions and root translation are metres in OpenCV camera coordinates
 (+x right, +y down, +z forward). Quaternions are `xyzw`. Fetch `GetStreamInfo`
 once per `stream_instance_id` before reshaping frame arrays. The published
 `pipeline_latency_ms` starts when the rectified matrix is submitted; the
-separate `rectification_ms` field reports the CPU remap. Protobuf serialization,
-gRPC transport, and client scheduling are additional client-observed latency.
+separate `rectification_ms` field reports the CPU remap. The optional
+`conversion_ms` field reports learned conversion plus body-joint FK. Protobuf
+serialization, gRPC transport, and client scheduling are additional
+client-observed latency.
 
 The default listener is loopback and plaintext. Binding plaintext gRPC beyond
 loopback logs a warning and is intended only for a trusted LAN. To enable

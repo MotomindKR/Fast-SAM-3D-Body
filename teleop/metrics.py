@@ -33,17 +33,26 @@ class PipelineMetrics:
             self.detection_ms = deque(maxlen=self.history_size)
             self.queue_ms = deque(maxlen=self.history_size)
             self.pose_ms = deque(maxlen=self.history_size)
+            self.conversion_ms = deque(maxlen=self.history_size)
             self.latency_ms = deque(maxlen=self.history_size)
 
     def increment(self, field: str, amount: int = 1) -> None:
         with self._lock:
             setattr(self, field, getattr(self, field) + amount)
 
-    def record(self, pose_ms: float, queue_ms: float, latency_ms: float) -> None:
+    def record(
+        self,
+        pose_ms: float,
+        queue_ms: float,
+        latency_ms: float,
+        conversion_ms: float | None = None,
+    ) -> None:
         with self._lock:
             self.inferred += 1
             self.queue_ms.append(float(queue_ms))
             self.pose_ms.append(float(pose_ms))
+            if conversion_ms is not None:
+                self.conversion_ms.append(float(conversion_ms))
             self.latency_ms.append(float(latency_ms))
 
     def record_detection(self, detection_ms: float) -> None:
@@ -58,6 +67,7 @@ class PipelineMetrics:
             detection = np.asarray(self.detection_ms, dtype=np.float64)
             queue = np.asarray(self.queue_ms, dtype=np.float64)
             pose = np.asarray(self.pose_ms, dtype=np.float64)
+            conversion = np.asarray(self.conversion_ms, dtype=np.float64)
             latency = np.asarray(self.latency_ms, dtype=np.float64)
 
             def percentile(values: np.ndarray, value: float) -> float:
@@ -87,6 +97,8 @@ class PipelineMetrics:
                 "queue_p95_ms": percentile(queue, 95),
                 "pose_p50_ms": percentile(pose, 50),
                 "pose_p95_ms": percentile(pose, 95),
+                "conversion_p50_ms": percentile(conversion, 50),
+                "conversion_p95_ms": percentile(conversion, 95),
                 # Compatibility aliases retained for existing dashboards.
                 "inference_p50_ms": percentile(pose, 50),
                 "inference_p95_ms": percentile(pose, 95),
